@@ -50,6 +50,8 @@ Supply the same immutable fixture image ID to the worker and API, and the OpenRo
 
 Set `PATCHPILOT_LOCAL_FIXTURE=1` and the same image pin in the local API's environment to expose the bundled development fixture. This preview uses the built-in Git commit and asks for the same execution and provider confirmation. The GitHub preflight endpoint keeps its own GitHub identity checks.
 
+Repository preparation uses `PATCHPILOT_WORKSPACE_ROOT` for an absolute worker-host path. The Windows development VM launcher uses the independent `PATCHPILOT_VM_STORAGE_ROOT` setting. The storage audit and relocation procedure are in [storage management](docs/storage-management.md).
+
 Hosted mode additionally requires the approved public GitHub fixture, HTTPS for the browser endpoint, `PATCHPILOT_JUDGE_CODE`, and a separate `PATCHPILOT_VISITOR_SIGNING_KEY`. Keep FastAPI on loopback behind the frontend proxy. The judge gate issues a signed, private visitor cookie and applies per-visitor ownership to previews, receipts, streams, and artifacts.
 
 ```powershell

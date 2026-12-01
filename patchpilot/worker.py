@@ -1,8 +1,10 @@
 """Trusted local worker. Only the built-in carton fixture reaches the runtime."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import logging
 import os
+from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -11,14 +13,67 @@ from sqlalchemy import func, select
 from .fixture import APPROVED_SNAPSHOT, PatchRejected
 from .fixture_git import BASE_COMMIT
 from .intake_store import IntakeError, database_engine
+from .intake_schema import worker_jobs
 from .openrouter import DEFAULT_MODEL, ProviderError, setting
 from .repair import evaluate_repair
 from .sandbox import DockerSandbox, SandboxError
 from .worker_store import WorkerStore
+from .worker_schema import workspaces
+from .workspace import WorkspaceError, WorkspaceManager, workspace_lock
 
 
 LOG = logging.getLogger("patchpilot.worker")
 RUNTIME_LOCK = 1346458453
+
+
+@contextmanager
+def prepared_workspace(store, lease, repository, attempt_id, manager=None):
+    """Keep the process lock throughout preparation and use by the leased worker."""
+    manager = manager or WorkspaceManager()
+    session_id = store.reserve_workspace(lease, attempt_id, manager.root, repository)
+    with workspace_lock(manager.root, session_id, attempt_id):
+        def check():
+            store.workspace_lease(lease, attempt_id, {"DOWNLOADING", "IN_USE"})
+
+        check()
+        result = manager._prepare(session_id, attempt_id, repository, lease_check=check)
+        store.workspace_lease(lease, attempt_id, {"DOWNLOADING"}, "IN_USE")
+        try:
+            yield result, check
+        finally:
+            store.workspace_lease(lease, attempt_id, {"IN_USE"}, "CLEANUP_PENDING")
+            manager._cleanup(session_id, attempt_id)
+            store.workspace_lease(lease, attempt_id, {"CLEANUP_PENDING"}, "CLEANED")
+
+
+def reconcile_workspaces(store, job_id, generation):
+    """Remove tracked workspaces only after revocation and exclusive lock acquisition."""
+    with store.engine.connect() as connection:
+        records = connection.execute(select(workspaces).where(
+            workspaces.c.job_id == job_id, workspaces.c.generation == generation,
+            workspaces.c.status != "CLEANED",
+        )).mappings().all()
+    for record in records:
+        manager = WorkspaceManager(Path(record["root"]))
+        with workspace_lock(manager.root, record["session_id"], record["attempt_id"]):
+            with store.engine.begin() as connection:
+                row = store._job(connection, worker_jobs.c.id == job_id)
+                if row is None or row["generation"] != generation or row["state"] not in {"RECOVERY_PENDING", "TEARDOWN"}:
+                    raise WorkspaceError("Workspace cleanup requires a revoked worker generation")
+                manager._cleanup(record["session_id"], record["attempt_id"])
+                connection.execute(workspaces.update().where(workspaces.c.attempt_id == record["attempt_id"])
+                                   .values(status="CLEANED"))
+
+
+def discover_orphan_workspaces(store, manager):
+    """Report untracked workspace directories without modifying them."""
+    with store.engine.connect() as connection:
+        records = connection.execute(select(workspaces.c.session_id, workspaces.c.attempt_id).where(
+            workspaces.c.root == str(manager.root), workspaces.c.status != "CLEANED",
+        )).all()
+    known = {manager._path(session_id, attempt_id).name for session_id, attempt_id in records}
+    return sorted(path.name for path in manager.root.glob("patchpilot-*")
+                  if path.name not in known and path.is_dir() and not path.is_symlink())
 
 
 def run_job(store, lease, authorization, sandbox):
@@ -58,6 +113,8 @@ def run_and_check_cleanup(store, lease, authorization, sandbox):
 
 def serve() -> None:
     logging.basicConfig(level=logging.INFO)
+    LOG.info("Workspace storage root: %s", os.environ.get("PATCHPILOT_WORKSPACE_ROOT")
+             or Path.home() / ".patchpilot" / "workspaces")
     image = setting("PATCHPILOT_SANDBOX_IMAGE")
     runtime = DockerSandbox(image)
     engine = database_engine(os.environ["DATABASE_URL"])
@@ -77,7 +134,8 @@ def serve() -> None:
             for job_id, generation in pending:
                 try:
                     runtime.reconcile(f"{job_id.hex}-{generation}")
-                except SandboxError:
+                    reconcile_workspaces(store, job_id, generation)
+                except (SandboxError, WorkspaceError, OSError):
                     LOG.warning("Waiting for runtime cleanup for job %s generation %s", job_id, generation)
                     continue
                 store.reconciled(job_id, generation)
@@ -110,8 +168,9 @@ def serve() -> None:
                     raise
                 try:
                     sandbox.reconcile(scope)
+                    reconcile_workspaces(store, lease.job_id, lease.generation)
                     store.reconciled(lease.job_id, lease.generation)
-                except SandboxError:
+                except (SandboxError, WorkspaceError, OSError):
                     LOG.warning("Waiting for cleanup of generation %s", scope)
             except SandboxError as error:
                 LOG.warning("Runtime cleanup required for job %s: %s", lease.job_id, error)

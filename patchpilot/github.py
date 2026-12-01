@@ -11,6 +11,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 API_ORIGIN = "https://api.github.com"
 REPO_PATH = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}"
 ISSUE_URL = re.compile(rf"https://github\.com/({REPO_PATH})/issues/([1-9][0-9]{{0,9}})/?", re.ASCII | re.IGNORECASE)
+REPOSITORY_URL = re.compile(rf"https://github\.com/({REPO_PATH})/?", re.ASCII | re.IGNORECASE)
 SHA_PATTERN = r"[0-9a-f]{40}"
 METADATA_MEDIA_TYPE = "application/vnd.github+json"
 SHA_MEDIA_TYPE = "application/vnd.github.sha"
@@ -41,6 +42,14 @@ class PublicIssue:
     base_commit_sha: str
 
 
+@dataclass(frozen=True)
+class PublicRepository:
+    repository_id: int
+    repository: str
+    target_ref: str
+    base_commit_sha: str
+
+
 def issue_identity(url: str) -> tuple[str, int]:
     match = ISSUE_URL.fullmatch(url.strip())
     if not match or match[1].split("/")[1] in {".", ".."}:
@@ -66,6 +75,28 @@ def clean_title(title: str) -> str:
 
 
 class GitHubClient:
+    def resolve_repository(self, url: str, target_ref: str | None = None) -> PublicRepository:
+        match = REPOSITORY_URL.fullmatch(url.strip())
+        if not match or match[1].split("/")[1] in {".", ".."}:
+            raise GitHubError(422, "INVALID_GITHUB_REPOSITORY_URL", "Enter an HTTPS GitHub repository URL")
+        requested = match[1]
+        if target_ref is not None and not is_supported_ref(target_ref):
+            raise GitHubError(422, "INVALID_GITHUB_REF", "Enter a valid Git branch, tag, or commit reference")
+        data = self._read_json(f"/repos/{requested}", "GITHUB_REPOSITORY_UNAVAILABLE")
+        canonical, repo_id, default = data.get("full_name"), data.get("id"), data.get("default_branch")
+        if data.get("private") is not False or data.get("visibility") != "public":
+            raise GitHubError(404, "GITHUB_REPOSITORY_UNAVAILABLE", "Public GitHub repository not found")
+        if (type(repo_id) is not int or repo_id < 1 or not isinstance(canonical, str)
+                or canonical.casefold() != requested.casefold() or not isinstance(default, str)
+                or not is_supported_ref(default)):
+            raise GitHubError(502, "GITHUB_RESPONSE_INVALID", "GitHub returned invalid repository metadata")
+        ref = target_ref or default
+        raw = self._read(f"/repos/{canonical}/commits/{quote(ref, safe='')}", SHA_MEDIA_TYPE,
+                         "GITHUB_REF_UNAVAILABLE", limit=128).strip()
+        if not re.fullmatch(SHA_PATTERN.encode("ascii"), raw):
+            raise GitHubError(502, "GITHUB_RESPONSE_INVALID", "GitHub returned an invalid commit SHA")
+        return PublicRepository(repo_id, canonical, ref, raw.decode("ascii"))
+
     def resolve(self, url: str, target_ref: str | None) -> PublicIssue:
         requested_repo, issue_number = issue_identity(url)
         if target_ref is not None and not is_supported_ref(target_ref):

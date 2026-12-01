@@ -1,5 +1,15 @@
 # Implementation status
 
+## Repository preparation work in progress
+
+`patchpilot.github.GitHubClient.resolve_repository` resolves public GitHub repository metadata and an immutable commit. `patchpilot.workspace.WorkspaceManager` can retrieve a size-limited GitHub archive and verify its files against the commit's Git tree. `PATCHPILOT_WORKSPACE_ROOT` selects an absolute storage directory on the controller host. The default is the user's `.patchpilot/workspaces` directory. Worker workspace helpers bind tracked workspaces to the session, attempt, authorization and lease generation, hold an operating-system lock while in use, and reconcile revoked generations only when that lock is available. The existing bundled worker does not invoke the new repository preparation helper, and the hosted policy still permits only the existing fixture. Orphan discovery outside recorded database workspaces and full interrupted-download integration still need implementation and validation.
+
+The local Docker engine runs inside `.patchpilot/vm/fedora-pristine.qcow2` on the C: drive. Changing the workspace root does not move the VM disk or Docker's images and containers. A live preparation of `octocat/Hello-World` succeeded and was cleaned up. The requested `totec448-spec/chat-on-steroids` resolved to a commit but exceeded the default 100 MiB source-size or file-count limits. The new five controlled workspace tests passed. The current Docker runtime was unavailable during the fixture replay and two physical lifecycle test cases, so those checks need to be rerun after runtime recovery.
+
+`PATCHPILOT_VM_STORAGE_ROOT` is supported by `scripts/start_fixture_vm.py` for an existing VM disk. No disk has been moved. The copy, boot and inventory checks in [storage management](storage-management.md) remain unverified on another drive.
+
+After adding migration `0007_workspaces`, the PostgreSQL-backed backend suite ran 46 tests successfully with one physical Docker lifecycle test skipped because the VM was unavailable. Workspace tests and the worker's lease-expiry, lock, stale-result, target-authorization, cleanup-failure and recovery tests passed. The standalone orphan discovery helper reports untracked workspace directories without deleting them. Its full integration into worker startup, a live interrupted repository download, and real-worker repository preparation are still outstanding.
+
 The [remaining-work audit](remaining-work-audit.md) records the pre-change baseline and open dependencies. The [demo runbook](demo-runbook.md) defines the current live bundled-fixture acceptance and independent replay. The [security model](security-model.md) describes the fixture's data flows and execution boundary.
 
 ## Foundation

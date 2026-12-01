@@ -203,7 +203,7 @@ def create_app(
     local_sandbox = None
     if (current_policy.mode == "LOCAL_SELF_HOSTED" and os.environ.get("PATCHPILOT_LOCAL_FIXTURE") == "1"
             and worker_store is not None and re.fullmatch(IMAGE_PATTERN, local_image)):
-        local_sandbox = SandboxPreview(sandbox_image_digest=local_image.split("@", 1)[1])
+        local_sandbox = SandboxPreview(sandbox_image_digest=local_image.rsplit("@", 1)[-1])
     policy_hash = sha256(canonical_json({
         "policy": current_policy.model_dump(mode="json"),
         "sandbox": sandbox.model_dump(mode="json") if sandbox is not None else None,
@@ -397,11 +397,19 @@ def create_app(
 
         def patch_response(session_id: UUID, request: Request, target_id: str | None,
                            attempt_id: str | None = None) -> Response:
-            diff = worker_store.diff(principal(request), session_id, attempt_id, target_id=target_id)
-            return Response(diff, media_type="text/plain", headers={
+            diff, verification = worker_store.patch_download(principal(request), session_id, attempt_id, target_id=target_id)
+            headers = {
                 "Content-Disposition": 'attachment; filename="candidate.patch"',
                 "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-            })
+            }
+            if verification:
+                headers.update({
+                    "X-PatchPilot-Verification-Id": verification["verification_record_id"],
+                    "X-PatchPilot-Diff-SHA256": verification["candidate_diff_sha256"],
+                    "Link": (f'</api/v1/repairs/{session_id}/tests?target_id={verification["target_id"]}>; '
+                             'rel="describedby"'),
+                })
+            return Response(diff, media_type="text/plain", headers=headers)
 
         @app.get("/api/v1/repairs/{session_id}/diff")
         def patch_download(session_id: UUID, request: Request, target_id: ExpectedTarget = None) -> Response:
@@ -420,7 +428,8 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
             details = worker_store.details(owner, session_id, target_id=target_id)
             report = details.get("report") or {}
-            return {"attempt": report.get("attempt"), "tests": report.get("tests", [])}
+            return {"attempt": report.get("attempt"), "tests": report.get("tests", []),
+                    "verification": report.get("verification")}
 
         @app.get("/api/v1/repairs/{session_id}/events")
         async def stream(session_id: UUID, request: Request, target_id: ExpectedTarget = None):

@@ -1,0 +1,220 @@
+"""Prepare bounded, non-executable GitHub source snapshots for trusted callers."""
+
+from dataclasses import asdict
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import tarfile
+from threading import Event
+from time import monotonic
+from urllib.request import Request, build_opener
+from uuid import UUID
+
+from .github import GitHubClient, PublicRepository, RejectRedirect
+
+
+class WorkspaceError(RuntimeError):
+    pass
+
+
+@contextmanager
+def workspace_lock(root: Path, session_id: UUID, attempt_id: UUID):
+    """A process-held lock survives threads and is released by the OS after a crash."""
+    lock_dir = root / ".locks"
+    lock_dir.mkdir(exist_ok=True)
+    if lock_dir.is_symlink() or lock_dir.resolve().parent != root:
+        raise WorkspaceError("Workspace lock directory is unsafe")
+    lock_path = lock_dir / f"{session_id.hex}-{attempt_id.hex}.lock"
+    if lock_path.is_symlink():
+        raise WorkspaceError("Workspace lock is unsafe")
+    with lock_path.open("a+b") as handle:
+        handle.seek(0, 2)
+        if handle.tell() == 0:
+            handle.write(b"0")
+            handle.flush()
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise WorkspaceError("Workspace is in use") from None
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+class WorkspaceManager:
+    """Use a dedicated storage root. Callers must retain the job lease during use."""
+
+    def __init__(self, root: Path | None = None, *, max_bytes: int = 100 * 1024 * 1024,
+                 max_files: int = 10000, timeout: int = 120):
+        if root is None:
+            configured = os.environ.get("PATCHPILOT_WORKSPACE_ROOT", "").strip()
+            root = Path(configured) if configured else Path.home() / ".patchpilot" / "workspaces"
+        if not root.is_absolute() or root.is_symlink():
+            raise WorkspaceError("Workspace root must be an absolute directory, not a symbolic link")
+        if min(max_bytes, max_files, timeout) <= 0:
+            raise WorkspaceError("Workspace limits must be positive")
+        root.mkdir(parents=True, exist_ok=True)
+        self.root = root.resolve(strict=True)
+        if not self.root.is_dir() or self.root == Path(self.root.anchor):
+            raise WorkspaceError("Workspace root must be a dedicated directory")
+        self.max_bytes, self.max_files, self.timeout = max_bytes, max_files, timeout
+
+    def _path(self, session_id: UUID, attempt_id: UUID) -> Path:
+        if not isinstance(session_id, UUID) or not isinstance(attempt_id, UUID):
+            raise WorkspaceError("Session and attempt must be UUIDs")
+        return self.root / f"patchpilot-{session_id.hex}-{attempt_id.hex}"
+
+    def prepare(self, session_id: UUID, attempt_id: UUID, repository: PublicRepository,
+                *, cancelled: Event | None = None, lease_check=None) -> dict:
+        with workspace_lock(self.root, session_id, attempt_id):
+            return self._prepare(session_id, attempt_id, repository, cancelled=cancelled, lease_check=lease_check)
+
+    def _prepare(self, session_id: UUID, attempt_id: UUID, repository: PublicRepository,
+                 *, cancelled: Event | None = None, lease_check=None) -> dict:
+        if (not isinstance(repository, PublicRepository) or repository.repository_id < 1
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository.repository)
+                or not re.fullmatch(r"[0-9a-f]{40}", repository.base_commit_sha)):
+            raise WorkspaceError("Invalid immutable repository identity")
+        path = self._path(session_id, attempt_id)
+        if shutil.disk_usage(self.root).free < self.max_bytes * 2:
+            raise WorkspaceError("Insufficient free space for the configured workspace limit")
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            raise WorkspaceError("Workspace already exists") from None
+        marker = {"session_id": session_id.hex, "attempt_id": attempt_id.hex, **asdict(repository)}
+        (path / "identity.json").write_text(json.dumps(marker), encoding="utf-8")
+        started = monotonic()
+
+        def check():
+            if lease_check is not None:
+                lease_check()
+            if cancelled is not None and cancelled.is_set():
+                raise WorkspaceError("Workspace preparation cancelled")
+            if monotonic() - started > self.timeout:
+                raise WorkspaceError("Workspace preparation timed out")
+
+        try:
+            client = GitHubClient()
+            commit = client._read_json(f"/repos/{repository.repository}/git/commits/{repository.base_commit_sha}",
+                                       "GITHUB_COMMIT_UNAVAILABLE")
+            tree_sha = commit.get("tree", {}).get("sha")
+            if commit.get("sha") != repository.base_commit_sha or not re.fullmatch(r"[0-9a-f]{40}", str(tree_sha)):
+                raise WorkspaceError("GitHub returned an invalid commit identity")
+            tree = client._read_json(f"/repos/{repository.repository}/git/trees/{tree_sha}?recursive=1",
+                                     "GITHUB_COMMIT_UNAVAILABLE")
+            if tree.get("sha") != tree_sha:
+                raise WorkspaceError("GitHub commit and tree identity differ")
+            entries = tree.get("tree")
+            if tree.get("truncated") is not False or not isinstance(entries, list):
+                raise WorkspaceError("GitHub returned an incomplete repository tree")
+            expected = {}
+            for entry in entries:
+                if entry.get("type") == "tree":
+                    continue
+                if entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"}:
+                    raise WorkspaceError("Repository contains unsupported links or submodules")
+                name, blob, size = entry.get("path"), entry.get("sha"), entry.get("size")
+                if (not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{40}", str(blob))
+                        or type(size) is not int or size < 0 or name in expected):
+                    raise WorkspaceError("GitHub returned an invalid tree entry")
+                expected[name] = (blob, size)
+            if len(expected) > self.max_files or sum(size for _, size in expected.values()) > self.max_bytes:
+                raise WorkspaceError("Repository exceeds workspace limits")
+            check()
+            archive = path / "archive.tar.gz"
+            url = f"https://codeload.github.com/{repository.repository}/tar.gz/{repository.base_commit_sha}"
+            request = Request(url, headers={"User-Agent": "PatchPilot-Studio"})
+            with build_opener(RejectRedirect()).open(request, timeout=min(self.timeout, 30)) as response, archive.open("xb") as out:
+                total = 0
+                while chunk := response.read(65536):
+                    check()
+                    total += len(chunk)
+                    if total > self.max_bytes:
+                        raise WorkspaceError("Compressed repository exceeds workspace limit")
+                    out.write(chunk)
+            source = path / "source"
+            source.mkdir()
+            found, folded = set(), set()
+            with tarfile.open(archive, "r:gz") as tar:
+                member_count = 0
+                for member in tar:
+                    check()
+                    member_count += 1
+                    if member_count > self.max_files * 3 + 1:
+                        raise WorkspaceError("Archive exceeds the entry limit")
+                    parts = PurePosixPath(member.name).parts
+                    if len(parts) == 1 and member.isdir():
+                        continue
+                    if len(parts) < 2 or any(part in {"", ".", "..", ".git"} for part in parts):
+                        raise WorkspaceError("Archive contains an unsafe path")
+                    name = "/".join(parts[1:])
+                    if ("\\" in name or ":" in name or any(p.endswith((".", " ")) for p in parts)
+                            or any(re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", p) for p in parts)):
+                        raise WorkspaceError("Archive contains an unsafe path")
+                    if member.isdir():
+                        continue
+                    if not member.isfile() or name not in expected or name.casefold() in folded:
+                        raise WorkspaceError("Archive contains an unexpected file or link")
+                    blob, size = expected[name]
+                    if member.size != size:
+                        raise WorkspaceError("Archive file size differs from the pinned tree")
+                    destination = source.joinpath(*parts[1:])
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    digest = hashlib.sha1(f"blob {size}\0".encode(), usedforsecurity=False)
+                    with tar.extractfile(member) as incoming, destination.open("xb") as out:
+                        while chunk := incoming.read(65536):
+                            check()
+                            digest.update(chunk)
+                            out.write(chunk)
+                    if digest.hexdigest() != blob:
+                        raise WorkspaceError("Archive content differs from the pinned tree")
+                    found.add(name)
+                    folded.add(name.casefold())
+            if found != set(expected):
+                raise WorkspaceError("Archive is missing files from the pinned tree")
+            check()
+            archive.unlink()
+            return {**marker, "path": str(source), "file_count": len(found),
+                    "bytes": sum(size for _, size in expected.values())}
+        except BaseException:
+            self._cleanup(session_id, attempt_id)
+            raise
+
+    def cleanup(self, session_id: UUID, attempt_id: UUID) -> None:
+        with workspace_lock(self.root, session_id, attempt_id):
+            self._cleanup(session_id, attempt_id)
+
+    def _cleanup(self, session_id: UUID, attempt_id: UUID) -> None:
+        path = self._path(session_id, attempt_id)
+        if not path.exists():
+            return
+        if path.is_symlink() or path.resolve().parent != self.root:
+            raise WorkspaceError("Workspace path is unsafe")
+        marker = path / "identity.json"
+        if marker.is_symlink() or not marker.is_file():
+            raise WorkspaceError("Workspace ownership marker is missing")
+        try:
+            identity = json.loads(marker.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            raise WorkspaceError("Workspace ownership marker is invalid") from None
+        if identity.get("session_id") != session_id.hex or identity.get("attempt_id") != attempt_id.hex:
+            raise WorkspaceError("Workspace ownership does not match")
+        shutil.rmtree(path)
+        if path.exists():
+            raise WorkspaceError("Workspace cleanup could not be verified")

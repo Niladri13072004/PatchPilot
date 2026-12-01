@@ -12,7 +12,7 @@ from .intake_store import ACTIVE_STATUSES, IntakeError, IntakeStore, now, sessio
 from .manifest import manifest
 from .repair import Attempt, validate_evaluation
 from .repair_target import targets
-from .worker_schema import artifacts, attempts, evaluations, leases, outcomes, retries
+from .worker_schema import artifacts, attempts, evaluations, leases, outcomes, retries, workspaces
 
 
 LEASE_TTL = timedelta(seconds=45)
@@ -35,6 +35,34 @@ def stale() -> IntakeError:
 
 
 class WorkerStore(IntakeStore):
+    def reserve_workspace(self, lease, attempt_id, root, repository):
+        with self.engine.begin() as connection:
+            row, _, current = self._lease(connection, lease)
+            target = connection.execute(session_select().where(
+                repair_sessions.c.id == row["session_id"])).mappings().one()
+            if (repository.repository_id, repository.repository, repository.target_ref, repository.base_commit_sha) != (
+                    target["github_repository_id"], target["repository"], target["target_ref"], target["base_commit_sha"]):
+                raise IntakeError(403, "WORKSPACE_TARGET_MISMATCH", "Workspace target differs from authorization")
+            connection.execute(workspaces.insert().values(
+                attempt_id=attempt_id, session_id=row["session_id"], job_id=lease.job_id,
+                generation=lease.generation, root=str(root), status="DOWNLOADING", created_at=current,
+            ))
+            return row["session_id"]
+
+    def workspace_lease(self, lease, attempt_id, expected, new_status=None):
+        with self.engine.begin() as connection:
+            self._lease(connection, lease)
+            record = connection.execute(select(workspaces).where(
+                workspaces.c.attempt_id == attempt_id, workspaces.c.job_id == lease.job_id,
+                workspaces.c.generation == lease.generation,
+            ).with_for_update()).mappings().one_or_none()
+            if record is None or record["status"] not in expected:
+                raise IntakeError(409, "WORKSPACE_STATE_INVALID", "Workspace state or lease is invalid")
+            if new_status:
+                connection.execute(workspaces.update().where(workspaces.c.attempt_id == attempt_id)
+                                   .values(status=new_status))
+            return record
+
     def _job(self, connection, *criteria):
         job = connection.execute(
             select(worker_jobs)
@@ -332,7 +360,10 @@ class WorkerStore(IntakeStore):
                 select(worker_jobs.c.id, worker_jobs.c.session_id, repair_sessions.c.authorization_id)
                 .join(outcomes, outcomes.c.job_id == worker_jobs.c.id)
                 .join(repair_sessions, repair_sessions.c.id == worker_jobs.c.session_id)
-                .where(outcomes.c.completed_at <= current - EVENT_TTL).limit(100)
+                .where(outcomes.c.completed_at <= current - EVENT_TTL,
+                       ~select(workspaces.c.attempt_id).where(
+                           workspaces.c.job_id == worker_jobs.c.id, workspaces.c.status != "CLEANED"
+                       ).exists()).limit(100)
             ).all()
             if not expired:
                 return
@@ -341,6 +372,7 @@ class WorkerStore(IntakeStore):
             connection.execute(artifacts.delete().where(artifacts.c.attempt_id.in_(attempt_ids)))
             connection.execute(evaluations.delete().where(evaluations.c.job_id.in_(job_ids)))
             connection.execute(attempts.delete().where(attempts.c.job_id.in_(job_ids)))
+            connection.execute(workspaces.delete().where(workspaces.c.job_id.in_(job_ids)))
             connection.execute(outcomes.delete().where(outcomes.c.job_id.in_(job_ids)))
             connection.execute(leases.delete().where(leases.c.job_id.in_(job_ids)))
             connection.execute(retries.delete().where(

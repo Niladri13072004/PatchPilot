@@ -63,3 +63,15 @@ attempts = Table(
     UniqueConstraint("job_id", "generation", name="uq_patch_attempt_generation"),
     ForeignKeyConstraint(["job_id", "generation"], [leases.c.job_id, leases.c.generation]),
 )
+
+workspaces = Table(
+    "repository_workspaces", metadata,
+    Column("attempt_id", Uuid, primary_key=True),
+    Column("session_id", ForeignKey(repair_sessions.c.id), nullable=False),
+    Column("job_id", Uuid, nullable=False),
+    Column("generation", Integer, nullable=False),
+    Column("root", String(1000), nullable=False),
+    Column("status", String(32), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["job_id", "generation"], [leases.c.job_id, leases.c.generation]),
+)
