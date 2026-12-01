@@ -20,6 +20,9 @@ from .sandbox import DockerSandbox, SandboxError
 from .worker_store import WorkerStore
 from .worker_schema import workspaces
 from .workspace import WorkspaceError, WorkspaceManager, workspace_lock
+from .github import GitHubClient, GitHubError, PublicRepository
+from tarfile import TarError
+from urllib.error import URLError
 
 
 LOG = logging.getLogger("patchpilot.worker")
@@ -36,7 +39,19 @@ def prepared_workspace(store, lease, repository, attempt_id, manager=None):
             store.workspace_lease(lease, attempt_id, {"DOWNLOADING", "IN_USE"})
 
         check()
-        result = manager._prepare(session_id, attempt_id, repository, lease_check=check)
+        try:
+            resolved = GitHubClient().resolve_repository(
+                f"https://github.com/{repository.repository}", repository.base_commit_sha)
+            check()
+            if (resolved.repository_id, resolved.repository, resolved.base_commit_sha) != (
+                    repository.repository_id, repository.repository, repository.base_commit_sha):
+                raise WorkspaceError("GitHub repository identity or pinned commit changed")
+            result = manager._prepare(session_id, attempt_id, repository, lease_check=check)
+        except Exception:
+            check()
+            if not manager._path(session_id, attempt_id).exists():
+                store.workspace_lease(lease, attempt_id, {"DOWNLOADING"}, "CLEANED")
+            raise
         store.workspace_lease(lease, attempt_id, {"DOWNLOADING"}, "IN_USE")
         try:
             yield result, check
@@ -77,6 +92,28 @@ def discover_orphan_workspaces(store, manager):
 
 
 def run_job(store, lease, authorization, sandbox):
+    target = store.workspace_target(lease)
+    if target["github_repository_id"] > 0:
+        repository = PublicRepository(target["github_repository_id"], target["repository"],
+                                      target["target_ref"], target["base_commit_sha"])
+        try:
+            with prepared_workspace(store, lease, repository, uuid4()) as (workspace, check):
+                check()
+                store.workspace_prepared(lease, workspace)
+                return repository_stage(workspace, check, store, lease, authorization, sandbox)
+        except (WorkspaceError, GitHubError, OSError, TarError, URLError) as error:
+            LOG.warning("Repository preparation failed for job %s: %s", lease.job_id, error)
+            with store.engine.connect() as connection:
+                pending = connection.scalar(select(workspaces.c.attempt_id).where(
+                    workspaces.c.job_id == lease.job_id, workspaces.c.generation == lease.generation,
+                    workspaces.c.status != "CLEANED").limit(1))
+            if pending:
+                raise SandboxError("Workspace cleanup requires recovery") from error
+            return None, None, "REPOSITORY_PREPARATION_FAILED"
+    return fixture_job(store, lease, authorization, sandbox)
+
+
+def fixture_job(store, lease, authorization, sandbox, attempt_id=None):
     policy = authorization["sandbox_policy"]
     disclosure = authorization["model_disclosure"]
     if (authorization["base_commit_sha"] != BASE_COMMIT
@@ -89,6 +126,7 @@ def run_job(store, lease, authorization, sandbox):
         report, diff = evaluate_repair(
             sandbox, lambda stage: store.progress(lease, stage),
             job_id=lease.job_id.hex, lease_generation=lease.generation,
+            attempt_id=attempt_id,
             on_attempt=lambda attempt, diff: store.record_attempt(lease, attempt, diff),
         )
         return report, diff, None
@@ -102,6 +140,14 @@ def run_job(store, lease, authorization, sandbox):
     except SandboxError as error:
         LOG.warning("Isolated fixture operation failed for job %s: %s", lease.job_id, error)
         return None, None, "ISOLATED_EXECUTION_FAILED"
+
+
+def repository_stage(workspace, check, store, lease, authorization, sandbox):
+    """Boundary for a future authorized repository repair stage."""
+    check()
+    if workspace["base_commit_sha"] == BASE_COMMIT:
+        return fixture_job(store, lease, authorization, sandbox, attempt_id=workspace["attempt_id"])
+    return None, None, "REPOSITORY_REPAIR_NOT_SUPPORTED"
 
 
 def run_and_check_cleanup(store, lease, authorization, sandbox):

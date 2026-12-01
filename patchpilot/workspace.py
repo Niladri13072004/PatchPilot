@@ -110,14 +110,17 @@ class WorkspaceManager:
                 raise WorkspaceError("Workspace preparation timed out")
 
         try:
+            check()
             client = GitHubClient()
             commit = client._read_json(f"/repos/{repository.repository}/git/commits/{repository.base_commit_sha}",
                                        "GITHUB_COMMIT_UNAVAILABLE")
+            check()
             tree_sha = commit.get("tree", {}).get("sha")
             if commit.get("sha") != repository.base_commit_sha or not re.fullmatch(r"[0-9a-f]{40}", str(tree_sha)):
                 raise WorkspaceError("GitHub returned an invalid commit identity")
             tree = client._read_json(f"/repos/{repository.repository}/git/trees/{tree_sha}?recursive=1",
                                      "GITHUB_COMMIT_UNAVAILABLE")
+            check()
             if tree.get("sha") != tree_sha:
                 raise WorkspaceError("GitHub commit and tree identity differ")
             entries = tree.get("tree")
@@ -193,6 +196,9 @@ class WorkspaceManager:
             return {**marker, "path": str(source), "file_count": len(found),
                     "bytes": sum(size for _, size in expected.values())}
         except BaseException:
+            # Revoked workers leave partial files for the fenced recovery path.
+            if lease_check is not None:
+                lease_check()
             self._cleanup(session_id, attempt_id)
             raise
 

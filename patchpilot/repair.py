@@ -110,6 +110,7 @@ def verdict(attempt: Attempt, evidence: list[Evidence], profile: dict) -> tuple[
 def evaluate_repair(
     sandbox: DockerSandbox, stage: Callable[[str], None] = lambda name: None,
     *, job_id: str | None = None, lease_generation: int | None = None,
+    attempt_id: str | None = None,
     on_attempt: Callable[[Attempt, bytes], None] = lambda attempt, diff: None,
 ) -> tuple[dict, bytes]:
     revision = load_revision()
@@ -117,7 +118,7 @@ def evaluate_repair(
     symbol = target_symbol(source)
     reproducer = profile["reproducer"]
     baseline_plan = Attempt(
-        uuid4().hex, revision.commit_sha, revision.snapshot_sha256, "", proof_hash(reproducer),
+        attempt_id or uuid4().hex, revision.commit_sha, revision.snapshot_sha256, "", proof_hash(reproducer),
         proof_hash(profile["regressions"]), sandbox.image_digest, sandbox.image_id, sha256(source), "", "",
         job_id, lease_generation,
     )

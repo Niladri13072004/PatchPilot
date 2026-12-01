@@ -35,6 +35,19 @@ def stale() -> IntakeError:
 
 
 class WorkerStore(IntakeStore):
+    def workspace_target(self, lease):
+        with self.engine.begin() as connection:
+            row, _, _ = self._lease(connection, lease)
+            return dict(connection.execute(session_select().where(
+                repair_sessions.c.id == row["session_id"])).mappings().one())
+
+    def workspace_prepared(self, lease, workspace):
+        with self.engine.begin() as connection:
+            row, _, _ = self._lease(connection, lease)
+            self._change(connection, row, "RUNNING", "LEASED", "WORKSPACE_PREPARED", {
+                "attempt_id": workspace["attempt_id"], "base_commit_sha": workspace["base_commit_sha"],
+            })
+
     def reserve_workspace(self, lease, attempt_id, root, repository):
         with self.engine.begin() as connection:
             row, _, current = self._lease(connection, lease)
