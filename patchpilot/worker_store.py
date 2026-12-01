@@ -1,0 +1,373 @@
+"""Serialize one repair's transitions on its job row and commit each event with its state."""
+
+from dataclasses import asdict, dataclass
+from datetime import timedelta
+from uuid import UUID
+
+from sqlalchemy import or_, select
+
+from .fixture import canonical_json, sha256
+from .intake_schema import execution_authorizations, issue_preflights, repair_sessions, session_events, worker_jobs
+from .intake_store import ACTIVE_STATUSES, IntakeError, IntakeStore, now, session_select, session_view, utc
+from .repair import Attempt, validate_evaluation
+from .repair_target import targets
+from .worker_schema import artifacts, attempts, evaluations, leases, outcomes, retries
+
+
+LEASE_TTL = timedelta(seconds=45)
+RUN_TTL = timedelta(minutes=8)
+ARTIFACT_TTL = timedelta(days=7)
+EVENT_TTL = timedelta(days=30)
+MAX_GENERATIONS = 2
+TERMINAL = ("COMPLETED", "ERRORED", "CANCELLED")
+
+
+@dataclass(frozen=True)
+class Lease:
+    job_id: UUID
+    generation: int
+    worker_id: UUID
+
+
+def stale() -> IntakeError:
+    return IntakeError(409, "STALE_LEASE", "The worker no longer owns this repair")
+
+
+class WorkerStore(IntakeStore):
+    def _job(self, connection, *criteria):
+        job = connection.execute(
+            select(worker_jobs)
+            .join(repair_sessions, worker_jobs.c.session_id == repair_sessions.c.id)
+            .where(*criteria).with_for_update(of=worker_jobs)
+        ).mappings().first()
+        if job is None:
+            return None
+        # Read session fields after acquiring the job lock. A joined read that
+        # waits for the lock can otherwise carry an earlier session sequence.
+        session = connection.execute(
+            select(repair_sessions.c.status, repair_sessions.c.event_sequence, repair_sessions.c.authorization_id)
+            .where(repair_sessions.c.id == job["session_id"])
+        ).mappings().one()
+        return {**job, **session}
+
+    def _change(self, connection, row, status, state, kind, payload=None):
+        sequence = row["event_sequence"] + 1
+        connection.execute(worker_jobs.update().where(worker_jobs.c.id == row["id"]).values(state=state))
+        connection.execute(repair_sessions.update().where(repair_sessions.c.id == row["session_id"]).values(
+            status=status, event_sequence=sequence,
+        ))
+        connection.execute(session_events.insert().values(
+            session_id=row["session_id"], sequence=sequence, kind=kind,
+            created_at=now(connection), payload={"status": status, **(payload or {})},
+        ))
+
+    def _lease(self, connection, lease: Lease):
+        row = self._job(connection, worker_jobs.c.id == lease.job_id)
+        if row is None or row["state"] != "LEASED" or row["generation"] != lease.generation:
+            raise stale()
+        current = now(connection)
+        criteria = (
+            leases.c.job_id == lease.job_id, leases.c.generation == lease.generation,
+            leases.c.worker_id == lease.worker_id, leases.c.revoked_at.is_(None), leases.c.expires_at > current,
+        )
+        record = connection.execute(select(leases.c.expires_at).where(*criteria)).first()
+        if record is None or utc(row["created_at"]) + RUN_TTL <= current:
+            raise stale()
+        return row, criteria, current
+
+    def claim(self, worker_id: UUID):
+        with self.engine.begin() as connection:
+            job_id = connection.scalar(
+                select(worker_jobs.c.id).where(worker_jobs.c.state == "READY")
+                .order_by(worker_jobs.c.created_at, worker_jobs.c.id).limit(1)
+                .with_for_update(skip_locked=True)
+            )
+            if job_id is None:
+                return None
+            row = self._job(connection, worker_jobs.c.id == job_id)
+            current = now(connection)
+            if utc(row["created_at"]) + RUN_TTL <= current:
+                self._terminal(connection, row, "ERRORED", "SESSION_DEADLINE", False)
+                return None
+            generation = row["generation"] + 1
+            connection.execute(worker_jobs.update().where(worker_jobs.c.id == job_id).values(generation=generation))
+            connection.execute(leases.insert().values(
+                job_id=job_id, generation=generation, worker_id=worker_id,
+                heartbeat_at=current, expires_at=current + LEASE_TTL,
+            ))
+            self._change(connection, row, "RUNNING", "LEASED", "WORKER_CLAIMED", {"generation": generation})
+            authorization = connection.execute(
+                select(execution_authorizations).where(execution_authorizations.c.id == row["authorization_id"])
+            ).mappings().one()
+            return Lease(job_id, generation, worker_id), authorization
+
+    def heartbeat(self, lease: Lease) -> None:
+        with self.engine.begin() as connection:
+            row, criteria, current = self._lease(connection, lease)
+            expires = min(current + LEASE_TTL, utc(row["created_at"]) + RUN_TTL)
+            connection.execute(leases.update().where(*criteria).values(heartbeat_at=current, expires_at=expires))
+
+    def progress(self, lease: Lease, stage: str) -> None:
+        if stage not in {"BASELINE", "PROPOSING_PATCH", "VERIFYING_PATCH"}:
+            raise ValueError("Unknown repair stage")
+        with self.engine.begin() as connection:
+            row, _, _ = self._lease(connection, lease)
+            self._change(connection, row, "RUNNING", "LEASED", "STAGE_STARTED", {"stage": stage})
+
+    def _revoke(self, connection, row) -> None:
+        connection.execute(leases.update().where(
+            leases.c.job_id == row["id"], leases.c.generation == row["generation"], leases.c.revoked_at.is_(None),
+        ).values(revoked_at=now(connection)))
+
+    def _terminal(self, connection, row, status, reason, has_evaluation):
+        self._revoke(connection, row)
+        connection.execute(outcomes.insert().values(
+            job_id=row["id"], reason=reason, completed_at=now(connection), has_evaluation=has_evaluation,
+        ))
+        self._change(connection, row, status, "DONE", "SESSION_FINALIZED", {"reason": reason})
+
+    def cancel(self, principal: str, session_id: UUID, *, target_id: str | None = None) -> None:
+        self.session(principal, session_id, target_id=target_id)
+        with self.engine.begin() as connection:
+            row = self._job(connection, worker_jobs.c.session_id == session_id, repair_sessions.c.principal_id == principal)
+            if row is None:
+                raise IntakeError(404, "REPAIR_NOT_FOUND", "Repair session not found")
+            if row["status"] in TERMINAL or row["status"] == "CANCELLING":
+                return
+            if row["state"] == "READY":
+                self._terminal(connection, row, "CANCELLED", "OPERATOR_CANCELLED", False)
+                return
+            self._revoke(connection, row)
+            self._change(connection, row, "CANCELLING", "TEARDOWN", "CANCELLATION_REQUESTED")
+
+    def expire_leases(self) -> None:
+        with self.engine.begin() as connection:
+            current = now(connection)
+            jobs = connection.scalars(
+                select(leases.c.job_id).where(leases.c.revoked_at.is_(None), leases.c.expires_at <= current)
+            ).all()
+            for job_id in jobs:
+                row = self._job(connection, worker_jobs.c.id == job_id)
+                if row is None or row["state"] != "LEASED":
+                    continue
+                expired = connection.scalar(select(leases.c.expires_at).where(
+                    leases.c.job_id == job_id, leases.c.generation == row["generation"],
+                ))
+                if utc(expired) > now(connection):
+                    continue
+                self._revoke(connection, row)
+                self._change(connection, row, "RECOVERING", "RECOVERY_PENDING", "WORKER_LEASE_EXPIRED")
+
+    def cleanup_targets(self):
+        with self.engine.connect() as connection:
+            return connection.execute(
+                select(worker_jobs.c.id, worker_jobs.c.generation)
+                .where(worker_jobs.c.state.in_(("RECOVERY_PENDING", "TEARDOWN")))
+                .order_by(worker_jobs.c.created_at),
+            ).all()
+
+    def reconciled(self, job_id: UUID, generation: int) -> None:
+        """Call only after the worker has confirmed all generation resources are gone."""
+        with self.engine.begin() as connection:
+            row = self._job(connection, worker_jobs.c.id == job_id)
+            if row is None or row["generation"] != generation or row["state"] not in {"RECOVERY_PENDING", "TEARDOWN"}:
+                return
+            if row["status"] == "CANCELLING":
+                self._terminal(connection, row, "CANCELLED", "OPERATOR_CANCELLED", False)
+            elif row["status"] == "CLEANING_UP":
+                self._terminal(connection, row, "ERRORED", "RUNTIME_FAILURE", False)
+            elif generation >= MAX_GENERATIONS or utc(row["created_at"]) + RUN_TTL <= now(connection):
+                self._terminal(connection, row, "ERRORED", "RECOVERY_BUDGET_EXHAUSTED", False)
+            else:
+                self._change(connection, row, "QUEUED", "READY", "WORKER_RECOVERY_REQUEUED")
+
+    def needs_cleanup(self, lease: Lease) -> None:
+        with self.engine.begin() as connection:
+            row, _, _ = self._lease(connection, lease)
+            self._revoke(connection, row)
+            self._change(connection, row, "CLEANING_UP", "TEARDOWN", "CLEANUP_REQUIRED")
+
+    def record_attempt(self, lease: Lease, attempt: Attempt) -> None:
+        if attempt.job_id != lease.job_id.hex or attempt.lease_generation != lease.generation:
+            raise stale()
+        with self.engine.begin() as connection:
+            row, _, current = self._lease(connection, lease)
+            data = asdict(attempt)
+            existing = connection.scalar(select(attempts.c.provenance).where(
+                attempts.c.job_id == lease.job_id, attempts.c.generation == lease.generation,
+            ))
+            if existing is not None:
+                if existing != data:
+                    raise IntakeError(409, "ATTEMPT_ALREADY_RECORDED", "This worker generation already has a candidate")
+                return
+            connection.execute(attempts.insert().values(
+                id=attempt.id, job_id=lease.job_id, generation=lease.generation, provenance=data, created_at=current,
+            ))
+            self._change(connection, row, "RUNNING", "LEASED", "PATCH_ATTEMPT_RECORDED", {"attempt_id": attempt.id})
+
+    def finish(self, lease: Lease, report: dict | None, diff: bytes | None, error=None) -> None:
+        with self.engine.begin() as connection:
+            row = self._job(connection, worker_jobs.c.id == lease.job_id)
+            if row and row["status"] == "COMPLETED" and row["generation"] == lease.generation and report is not None:
+                accepted = connection.execute(
+                    select(evaluations.c.report, artifacts.c.sha256)
+                    .join(leases, (leases.c.job_id == evaluations.c.job_id)
+                          & (leases.c.generation == evaluations.c.generation))
+                    .outerjoin(artifacts, artifacts.c.attempt_id == evaluations.c.attempt_id)
+                    .where(evaluations.c.job_id == lease.job_id, evaluations.c.generation == lease.generation,
+                           leases.c.worker_id == lease.worker_id),
+                ).mappings().first()
+                supplied_hash = sha256(diff) if diff is not None else None
+                if (accepted and accepted["sha256"] == supplied_hash
+                        and canonical_json(accepted["report"]) == canonical_json(report)):
+                    return
+            row, _, current = self._lease(connection, lease)
+            if report is None:
+                self._terminal(connection, row, "ERRORED", error or "REPAIR_ERROR", False)
+                return
+            attempt = report.get("attempt")
+            if diff is not None and (attempt is None or attempt["diff_sha256"] != sha256(diff)):
+                raise ValueError("Evaluation does not match the exact patch bytes")
+            if report["verdict"] in {"VERIFIED", "VALIDATED"} and diff is None:
+                raise ValueError("A successful evaluation requires its exact patch bytes")
+            if diff is not None:
+                registered = connection.scalar(select(attempts.c.provenance).where(
+                    attempts.c.job_id == lease.job_id, attempts.c.generation == lease.generation,
+                ))
+                if registered != attempt:
+                    raise ValueError("Evaluation has no matching immutable candidate for this worker generation")
+                policy = connection.scalar(select(execution_authorizations.c.sandbox_policy).where(
+                    execution_authorizations.c.id == row["authorization_id"],
+                ))
+                validate_evaluation(report, diff, job_id=lease.job_id.hex, generation=lease.generation,
+                                    image_digest=policy.get("sandbox_image_digest"))
+            elif attempt is not None or (report["verdict"], report["reason"]) not in {
+                ("FAILED", "PATCH_REJECTED"), ("UNVERIFIED", "ASSESSMENT_BLOCKED"),
+            }:
+                raise ValueError("No-candidate evaluation reason is invalid")
+            connection.execute(evaluations.insert().values(
+                job_id=lease.job_id, generation=lease.generation, attempt_id=attempt["id"] if attempt else None,
+                report=report, completed_at=current,
+            ))
+            if diff is not None:
+                connection.execute(artifacts.insert().values(
+                    attempt_id=attempt["id"], sha256=attempt["diff_sha256"], content=diff,
+                    expires_at=current + ARTIFACT_TTL,
+                ))
+            self._terminal(connection, row, "COMPLETED", report["reason"], True)
+
+    def history(self, principal: str, *, offset: int, limit: int) -> list[dict]:
+        with self.engine.connect() as connection:
+            rows = connection.execute(session_select()
+                .join(worker_jobs, worker_jobs.c.session_id == repair_sessions.c.id)
+                .outerjoin(outcomes, outcomes.c.job_id == worker_jobs.c.id)
+                .where(repair_sessions.c.principal_id == principal,
+                       or_(outcomes.c.completed_at.is_(None),
+                           outcomes.c.completed_at > now(connection) - EVENT_TTL))
+                .order_by(repair_sessions.c.created_at.desc(), repair_sessions.c.id.desc())
+                .offset(offset).limit(limit)).mappings().all()
+        return [session_view(row) for row in rows]
+
+    def details(self, principal: str, session_id: UUID, *, target_id: str | None = None):
+        snapshot = self.session(principal, session_id, target_id=target_id)
+        with self.engine.connect() as connection:
+            snapshot["prior_session_id"] = connection.scalar(select(retries.c.prior_session_id).where(
+                retries.c.session_id == session_id,
+            ))
+            outcome = connection.execute(
+                select(outcomes.c.reason, evaluations.c.report, artifacts.c.expires_at, outcomes.c.completed_at,
+                       outcomes.c.has_evaluation, evaluations.c.attempt_id, attempts.c.provenance)
+                .join(worker_jobs, worker_jobs.c.id == outcomes.c.job_id)
+                .outerjoin(evaluations, (evaluations.c.job_id == worker_jobs.c.id)
+                           & (evaluations.c.generation == worker_jobs.c.generation))
+                .outerjoin(attempts, (attempts.c.id == evaluations.c.attempt_id)
+                           & (attempts.c.job_id == evaluations.c.job_id)
+                           & (attempts.c.generation == evaluations.c.generation))
+                .outerjoin(artifacts, artifacts.c.attempt_id == evaluations.c.attempt_id)
+                .where(worker_jobs.c.session_id == session_id)
+            ).mappings().first()
+            current = now(connection)
+            if outcome and utc(outcome["completed_at"]) + EVENT_TTL <= current:
+                raise IntakeError(410, "REPAIR_EXPIRED", "The retained repair record has expired")
+            snapshot["diff_expired"] = bool(outcome and outcome["expires_at"] and utc(outcome["expires_at"]) <= current)
+        if snapshot["status"] in TERMINAL and outcome:
+            report = outcome["report"]
+            if outcome["has_evaluation"]:
+                attempt = report.get("attempt") if report else None
+                if (report is None or (attempt is None) != (outcome["attempt_id"] is None)
+                        or (attempt is not None and (
+                            attempt != outcome["provenance"]
+                            or attempt.get("base_commit_sha") != snapshot["base_commit_sha"]
+                            or any(test.get("attempt_id") != outcome["attempt_id"] for test in report["tests"])
+                        ))):
+                    raise IntakeError(409, "EVIDENCE_SCOPE_MISMATCH", "The stored evidence did not match this repair")
+            snapshot.update(reason=outcome["reason"], report=report, expires_at=outcome["expires_at"])
+        return snapshot
+
+    def purge(self) -> None:
+        with self.engine.begin() as connection:
+            current = now(connection)
+            connection.execute(issue_preflights.delete().where(issue_preflights.c.expires_at <= current))
+            connection.execute(artifacts.update().where(
+                artifacts.c.expires_at <= current, artifacts.c.content.is_not(None),
+            ).values(content=None))
+            expired = connection.execute(
+                select(worker_jobs.c.id, worker_jobs.c.session_id, repair_sessions.c.authorization_id)
+                .join(outcomes, outcomes.c.job_id == worker_jobs.c.id)
+                .join(repair_sessions, repair_sessions.c.id == worker_jobs.c.session_id)
+                .where(outcomes.c.completed_at <= current - EVENT_TTL).limit(100)
+            ).all()
+            if not expired:
+                return
+            job_ids, session_ids, auth_ids = map(list, zip(*expired))
+            attempt_ids = select(evaluations.c.attempt_id).where(evaluations.c.job_id.in_(job_ids))
+            connection.execute(artifacts.delete().where(artifacts.c.attempt_id.in_(attempt_ids)))
+            connection.execute(evaluations.delete().where(evaluations.c.job_id.in_(job_ids)))
+            connection.execute(attempts.delete().where(attempts.c.job_id.in_(job_ids)))
+            connection.execute(outcomes.delete().where(outcomes.c.job_id.in_(job_ids)))
+            connection.execute(leases.delete().where(leases.c.job_id.in_(job_ids)))
+            connection.execute(retries.delete().where(
+                retries.c.session_id.in_(session_ids) | retries.c.prior_session_id.in_(session_ids),
+            ))
+            connection.execute(session_events.delete().where(session_events.c.session_id.in_(session_ids)))
+            connection.execute(worker_jobs.delete().where(worker_jobs.c.id.in_(job_ids)))
+            connection.execute(targets.delete().where(targets.c.session_id.in_(session_ids)))
+            connection.execute(repair_sessions.delete().where(repair_sessions.c.id.in_(session_ids)))
+            connection.execute(execution_authorizations.delete().where(execution_authorizations.c.id.in_(auth_ids)))
+
+    def diff(self, principal: str, session_id: UUID, attempt_id: str | None = None,
+             *, target_id: str | None = None) -> bytes:
+        snapshot = self.details(principal, session_id, target_id=target_id)
+        attempt = (snapshot.get("report") or {}).get("attempt")
+        if not attempt or (attempt_id is not None and attempt_id != attempt["id"]):
+            raise IntakeError(404, "DIFF_UNAVAILABLE", "There is no policy-cleared patch for this session")
+        with self.engine.connect() as connection:
+            row = connection.execute(
+                select(artifacts).where(artifacts.c.attempt_id == attempt["id"])
+            ).mappings().one_or_none()
+            if row is None:
+                raise IntakeError(404, "DIFF_UNAVAILABLE", "There is no policy-cleared patch for this session")
+            if utc(row["expires_at"]) <= now(connection) or row["content"] is None:
+                raise IntakeError(410, "DIFF_EXPIRED", "The exact patch has expired")
+            if row["sha256"] != attempt["diff_sha256"] or sha256(row["content"]) != row["sha256"]:
+                raise IntakeError(409, "DIFF_INTEGRITY_FAILURE", "The stored patch did not match its recorded hash")
+            return row["content"]
+
+    def events(self, principal: str, session_id: UUID, cursor: int, *, target_id: str | None = None):
+        snapshot = self.session(principal, session_id, target_id=target_id)
+        last = snapshot["event_sequence"]
+        if cursor > last:
+            raise IntakeError(422, "INVALID_EVENT_CURSOR", "The event cursor is ahead of the session")
+        with self.engine.connect() as connection:
+            completed_at = connection.scalar(
+                select(outcomes.c.completed_at).join(worker_jobs, worker_jobs.c.id == outcomes.c.job_id)
+                .where(worker_jobs.c.session_id == session_id)
+            )
+            if completed_at and utc(completed_at) + EVENT_TTL <= now(connection):
+                raise IntakeError(410, "REPAIR_EXPIRED", "The retained repair record has expired")
+            rows = connection.execute(select(session_events).where(
+                session_events.c.session_id == session_id, session_events.c.sequence > cursor,
+            ).order_by(session_events.c.sequence).limit(100)).mappings().all()
+        if cursor < last and (not rows or rows[0]["sequence"] != cursor + 1):
+            raise IntakeError(409, "EVENT_HISTORY_RESET", "Reload the session snapshot to resume its event stream")
+        return rows, snapshot["status"] not in ACTIVE_STATUSES and (not rows or rows[-1]["sequence"] >= last)

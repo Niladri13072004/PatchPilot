@@ -1,0 +1,10 @@
+*
+!requirements-api.txt
+!alembic.ini
+!migrations
+!migrations/**
+!fixtures
+!fixtures/**
+!patchpilot
+!patchpilot/**
+**/__pycache__

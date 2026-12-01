@@ -1,0 +1,8 @@
+{
+  "issue": "A partially filled carton is omitted. Seven items with a capacity of six should require two cartons.",
+  "reproducer": {"id": "partial-carton", "count": 7, "capacity": 6, "expected": 2, "baseline_observed": 1},
+  "regressions": [
+    {"id": "exact-multiple", "count": 12, "capacity": 6, "expected": 2},
+    {"id": "empty-order", "count": 0, "capacity": 6, "expected": 0}
+  ]
+}

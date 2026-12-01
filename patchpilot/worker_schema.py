@@ -1,0 +1,64 @@
+"""Additional tables for fenced repair execution and retained proof."""
+
+from sqlalchemy import (
+    Boolean, Column, DateTime, ForeignKey, ForeignKeyConstraint, Integer, LargeBinary,
+    MetaData, String, Table, UniqueConstraint, Uuid,
+)
+
+from .intake_schema import json_data, repair_sessions, worker_jobs
+
+
+metadata = MetaData()
+
+leases = Table(
+    "worker_leases", metadata,
+    Column("job_id", ForeignKey(worker_jobs.c.id), primary_key=True),
+    Column("generation", Integer, primary_key=True),
+    Column("worker_id", Uuid, nullable=False),
+    Column("heartbeat_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+    Column("revoked_at", DateTime(timezone=True)),
+)
+
+evaluations = Table(
+    "verification_records", metadata,
+    Column("job_id", Uuid, primary_key=True),
+    Column("generation", Integer, primary_key=True),
+    Column("attempt_id", String(32), unique=True),
+    Column("report", json_data, nullable=False),
+    Column("completed_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["job_id", "generation"], [leases.c.job_id, leases.c.generation]),
+)
+
+artifacts = Table(
+    "artifacts", metadata,
+    Column("attempt_id", ForeignKey(evaluations.c.attempt_id), primary_key=True),
+    Column("sha256", String(64), nullable=False),
+    Column("content", LargeBinary),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+)
+
+outcomes = Table(
+    "worker_outcomes", metadata,
+    Column("job_id", ForeignKey(worker_jobs.c.id), primary_key=True),
+    Column("reason", String(64), nullable=False),
+    Column("completed_at", DateTime(timezone=True), nullable=False),
+    Column("has_evaluation", Boolean, nullable=False),
+)
+
+retries = Table(
+    "repair_retries", metadata,
+    Column("session_id", ForeignKey(repair_sessions.c.id), primary_key=True),
+    Column("prior_session_id", ForeignKey(repair_sessions.c.id), nullable=False),
+)
+
+attempts = Table(
+    "patch_attempts", metadata,
+    Column("id", String(32), primary_key=True),
+    Column("job_id", Uuid, nullable=False),
+    Column("generation", Integer, nullable=False),
+    Column("provenance", json_data, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("job_id", "generation", name="uq_patch_attempt_generation"),
+    ForeignKeyConstraint(["job_id", "generation"], [leases.c.job_id, leases.c.generation]),
+)

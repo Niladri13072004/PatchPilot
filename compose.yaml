@@ -1,0 +1,78 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a local PostgreSQL password}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - patchpilot-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  api:
+    build:
+      context: .
+      target: api
+    network_mode: host
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set the PostgreSQL connection URL}
+      PATCHPILOT_MODE: ${PATCHPILOT_MODE:-LOCAL_SELF_HOSTED}
+      PATCHPILOT_LOCAL_FIXTURE: ${PATCHPILOT_LOCAL_FIXTURE:-1}
+      PATCHPILOT_SANDBOX_IMAGE: ${PATCHPILOT_SANDBOX_IMAGE:?Set the sandbox image digest}
+      PATCHPILOT_APPROVED_FIXTURE: ${PATCHPILOT_APPROVED_FIXTURE:-}
+      PATCHPILOT_JUDGE_CODE: ${PATCHPILOT_JUDGE_CODE:-}
+      PATCHPILOT_VISITOR_SIGNING_KEY: ${PATCHPILOT_VISITOR_SIGNING_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-openrouter/auto}
+    command: ["sh", "-c", "python -m alembic upgrade head && exec python -m uvicorn patchpilot.api:app --host 127.0.0.1 --no-proxy-headers"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/v1/configuration', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  studio:
+    build: ./studio
+    network_mode: host
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/v1/configuration').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+
+  worker:
+    build:
+      context: .
+      target: worker
+    network_mode: host
+    restart: on-failure
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set the PostgreSQL connection URL}
+      PATCHPILOT_SANDBOX_IMAGE: ${PATCHPILOT_SANDBOX_IMAGE:?Set the sandbox image digest}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-openrouter/auto}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Only this trusted controller connects to the SELinux-labeled host socket.
+    security_opt:
+      - label=disable
+    healthcheck:
+      test: ["CMD", "python", "-c", "from os import environ; from patchpilot.sandbox import DockerSandbox; DockerSandbox(environ['PATCHPILOT_SANDBOX_IMAGE'])"]
+      interval: 15s
+      timeout: 10s
+      retries: 4
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  patchpilot-db:
