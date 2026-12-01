@@ -37,7 +37,7 @@ def main() -> int:
             key_configured = bool(setting("OPENROUTER_API_KEY"))
             print("OpenRouter key configured" if key_configured else "OpenRouter key missing")
             DockerSandbox(setting("PATCHPILOT_SANDBOX_IMAGE"))
-            print("Linux Docker and the pinned Python image are ready")
+            print("Linux Docker and the pinned Python and Git fixture runtime are ready")
             return 0 if key_configured else 1
         if not args.authorize_openrouter:
             parser.error("repair requires --authorize-openrouter for this fixture")

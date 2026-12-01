@@ -13,11 +13,14 @@ type Check = {
   duration_ms: number;
 };
 type Report = {
+  provider?: string;
   model?: string;
+  provider_outcome?: string;
   issue?: string;
   suspect?: { path: string; symbol: string; line_start: number; line_end: number };
   attempt?: Record<string, string>;
   approved_invocation?: string[];
+  verification?: { verification_record_id: string };
   tests: Check[];
 };
 type Target = {
@@ -393,6 +396,7 @@ export default function Studio() {
   const draftMatchesSelection = (selection?.kind === "fixture" && !issue.trim() && !target.trim())
     || (selection?.kind === "issue" && issue.trim() === selection.url && target.trim() === selection.ref);
   const report = current?.report;
+  const preflightPending = mode === null || !!pending;
   const canRetry = current?.status === "ERRORED" || (current?.status === "COMPLETED" &&
     (current.verdict === "FAILED" || current.verdict === "UNVERIFIED"));
   return (
@@ -431,16 +435,16 @@ export default function Studio() {
             }}>
               <label htmlFor="issue">GitHub issue URL</label>
               <input id="issue" value={issue} onChange={(e) => { setIssue(e.target.value); setConsent(false); }}
-                placeholder="https://github.com/owner/repo/issues/123" maxLength={500} required disabled={!!pending} />
+                placeholder="https://github.com/owner/repo/issues/123" maxLength={500} required disabled={preflightPending} />
               <label htmlFor="ref">Target ref <span>optional</span></label>
               <input id="ref" value={target} onChange={(e) => { setTarget(e.target.value); setConsent(false); }}
-                placeholder="Default branch" maxLength={200} disabled={!!pending} />
-              <button className="primary" disabled={!!pending} type="submit">
+                placeholder="Default branch" maxLength={200} disabled={preflightPending} />
+              <button className="primary" disabled={preflightPending} type="submit">
                 {pending === "preflight" ? "Resolving issue…" : "Preview issue"}
               </button>
             </form>
             <div className="examples">
-              <button className="text" type="button" disabled={!!pending}
+              <button className="text" type="button" disabled={preflightPending}
                 onClick={() => { setIssue(fixtureIssue); setTarget(""); setConsent(false); }}>Use example issue</button>
               {hasFixture && <button className="text" type="button" disabled={!!pending}
                 onClick={() => selectWorkspace({ kind: "fixture" })}>Preview bundled fixture</button>}
@@ -485,7 +489,7 @@ export default function Studio() {
                   aria-live="polite">{current.verdict ? readable(current.verdict) : terminal.has(current.status) ?
                     "No assessment published" : "Pending assessment"}</strong></div>
               </div>
-              {current.reason && <p className="notice">{readable(current.reason)}</p>}
+              {current.reason && <p className="notice">{readable(report?.provider_outcome || current.reason)}</p>}
               <dl className="session-meta"><dt>Session</dt><dd>{current.session_id}</dd><dt>Base commit</dt><dd>{current.target.base_commit_sha}</dd>
                 {current.prior_session_id && <><dt>Previous session</dt><dd><a href={`?repair=${current.prior_session_id}`}>{current.prior_session_id}</a></dd></>}
               </dl>
@@ -501,6 +505,7 @@ export default function Studio() {
                 {events.map((event) => <li key={event.sequence}><time>{new Date(event.timestamp).toLocaleTimeString()}</time>
                   <span>{readable(event.stage || event.type)}</span></li>)}</ol></div>}
               {report && <div className="detail">
+                {report.model && <p>{report.provider} · {report.model}</p>}
                 {report.suspect && <><h3>Investigation</h3><p>{report.issue}</p>
                   <p className="mono">{report.suspect.path}:{report.suspect.line_start}–{report.suspect.line_end} · {report.suspect.symbol}</p></>}
                 {report.tests.length > 0 && <><h3>Checks</h3><p className="mono">{report.approved_invocation?.join(" ")}</p>
@@ -512,6 +517,8 @@ export default function Studio() {
                 {report.attempt && <><h3>Patch provenance</h3><dl>
                   {Object.entries(report.attempt).map(([key, value]) => <div key={key}><dt>{readable(key)}</dt><dd>{value}</dd></div>)}
                 </dl></>}
+                {report.verification && <p><a href={root + repairPath(current.session_id, current.target.target_id, "/tests")}>
+                  View verification manifest and test output</a></p>}
                 {current.expires_at && (current.diff_expired ? <p>Patch download expired.</p> : <>
                   <div className="patch-actions">
                     <button className="secondary" disabled={!!pending}

@@ -27,6 +27,10 @@ OUTPUT_SCHEMA = {
 class ProviderError(RuntimeError):
     """A safe description of an OpenRouter failure."""
 
+    def __init__(self, message: str, outcome: str = "MODEL_UNAVAILABLE"):
+        super().__init__(message)
+        self.outcome = outcome
+
 
 class RejectRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -79,19 +83,29 @@ def propose(issue_context: dict) -> dict:
         with build_opener(RejectRedirect()).open(request, timeout=45) as result:
             raw = result.read(MAX_RESPONSE_BYTES + 1)
         if len(raw) > MAX_RESPONSE_BYTES:
-            raise ProviderError("OpenRouter response exceeded the fixture budget")
+            raise ProviderError("OpenRouter response exceeded the fixture budget", "MODEL_RESPONSE_LIMIT")
         payload = json.loads(raw)
+        if payload["choices"][0].get("finish_reason") == "length":
+            raise ProviderError("OpenRouter exhausted the configured response budget", "MODEL_RESPONSE_LIMIT")
         candidate = json.loads(payload["choices"][0]["message"]["content"])
     except HTTPError as error:
-        raise ProviderError(f"OpenRouter returned HTTP {error.code}") from None
-    except (URLError, TimeoutError):
-        raise ProviderError("OpenRouter could not be reached") from None
-    except (ValueError, TypeError, KeyError, IndexError):
-        raise ProviderError("OpenRouter did not return a structured patch candidate") from None
+        outcome = {429: "MODEL_RATE_LIMITED", 408: "MODEL_TIMED_OUT", 402: "MODEL_QUOTA_UNAVAILABLE",
+                   413: "MODEL_CONTEXT_LIMIT"}.get(error.code, "MODEL_UNAVAILABLE")
+        raise ProviderError(f"OpenRouter returned HTTP {error.code}", outcome) from None
+    except TimeoutError:
+        raise ProviderError("OpenRouter timed out", "MODEL_TIMED_OUT") from None
+    except URLError as error:
+        outcome = "MODEL_TIMED_OUT" if isinstance(error.reason, TimeoutError) else "MODEL_UNAVAILABLE"
+        raise ProviderError("OpenRouter could not be reached", outcome) from None
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        raise ProviderError("OpenRouter did not return a structured patch candidate", "MODEL_RESPONSE_INVALID") from None
     if (not isinstance(candidate, dict) or set(candidate) != {"unified_diff", "summary"}
             or not isinstance(candidate["unified_diff"], str)
             or not isinstance(candidate["summary"], str)
-            or not candidate["unified_diff"].strip()
             or len(candidate["unified_diff"].encode("utf-8")) > MAX_DIFF_BYTES):
-        raise ProviderError("OpenRouter returned an invalid patch candidate")
-    return {"unified_diff": candidate["unified_diff"], "model": str(payload.get("model") or model)[:160]}
+        raise ProviderError("OpenRouter returned an invalid patch candidate", "MODEL_RESPONSE_INVALID")
+    if not candidate["unified_diff"].strip():
+        raise ProviderError("OpenRouter returned no patch", "MODEL_NO_PATCH")
+    completion = str(payload.get("id", ""))
+    return {"unified_diff": candidate["unified_diff"], "model": str(payload.get("model") or model)[:160],
+            "provider_response_id": completion if re.fullmatch(r"gen-[A-Za-z0-9_-]{1,128}", completion) else None}

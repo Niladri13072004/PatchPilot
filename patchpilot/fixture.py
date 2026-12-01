@@ -92,3 +92,14 @@ def validate_candidate(source: str, diff: str) -> str:
             continue
         raise PatchRejected("Candidate may use only arithmetic on the two fixture inputs")
     return updated
+
+
+def expected_git_diff(source: str, updated: str) -> str:
+    """Expected full-index Git diff for the approved single-file arithmetic change."""
+    def blob_id(content: str) -> str:
+        data = content.encode("utf-8")
+        return hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data, usedforsecurity=False).hexdigest()
+
+    body = difflib.unified_diff(source.splitlines(keepends=True), updated.splitlines(keepends=True),
+                               f"a/{TARGET}", f"b/{TARGET}", n=3)
+    return f"diff --git a/{TARGET} b/{TARGET}\nindex {blob_id(source)}..{blob_id(updated)} 100644\n" + "".join(body)

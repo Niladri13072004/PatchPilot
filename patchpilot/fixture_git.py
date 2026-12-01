@@ -21,6 +21,7 @@ class FixtureRevision:
     profile: dict
     snapshot_sha256: str
     commit_sha: str
+    bundle: bytes
 
 
 def load_revision(*, bundle_path: Path | None = None) -> FixtureRevision:
@@ -66,9 +67,10 @@ def load_revision(*, bundle_path: Path | None = None) -> FixtureRevision:
         if sha256(canonical_json({TARGET: pinned_source, "checks.json": pinned_profile})) != snapshot:
             raise PatchRejected("Git fixture content does not match the approved snapshot")
 
-        if bundle_path is not None:
-            path = bundle_path.resolve()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            run("update-ref", "refs/heads/main", commit)
-            run("bundle", "create", str(path), "refs/heads/main")
-    return FixtureRevision(pinned_source, pinned_profile, snapshot, commit)
+        run("update-ref", "refs/heads/main", commit)
+        run("bundle", "create", "fixture.bundle", "refs/heads/main")
+        bundle = (Path(directory) / "fixture.bundle").read_bytes()
+    if bundle_path is not None:
+        bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        bundle_path.write_bytes(bundle)
+    return FixtureRevision(pinned_source, pinned_profile, snapshot, commit, bundle)

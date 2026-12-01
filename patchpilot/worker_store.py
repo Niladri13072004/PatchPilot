@@ -9,6 +9,7 @@ from sqlalchemy import or_, select
 from .fixture import canonical_json, sha256
 from .intake_schema import execution_authorizations, issue_preflights, repair_sessions, session_events, worker_jobs
 from .intake_store import ACTIVE_STATUSES, IntakeError, IntakeStore, now, session_select, session_view, utc
+from .manifest import manifest
 from .repair import Attempt, validate_evaluation
 from .repair_target import targets
 from .worker_schema import artifacts, attempts, evaluations, leases, outcomes, retries
@@ -187,21 +188,24 @@ class WorkerStore(IntakeStore):
             self._revoke(connection, row)
             self._change(connection, row, "CLEANING_UP", "TEARDOWN", "CLEANUP_REQUIRED")
 
-    def record_attempt(self, lease: Lease, attempt: Attempt) -> None:
+    def record_attempt(self, lease: Lease, attempt: Attempt, diff: bytes) -> None:
         if attempt.job_id != lease.job_id.hex or attempt.lease_generation != lease.generation:
             raise stale()
+        if sha256(diff) != attempt.diff_sha256:
+            raise ValueError("Candidate bytes do not match the immutable attempt")
         with self.engine.begin() as connection:
             row, _, current = self._lease(connection, lease)
             data = asdict(attempt)
-            existing = connection.scalar(select(attempts.c.provenance).where(
+            existing = connection.execute(select(attempts.c.provenance, attempts.c.candidate).where(
                 attempts.c.job_id == lease.job_id, attempts.c.generation == lease.generation,
-            ))
+            )).mappings().one_or_none()
             if existing is not None:
-                if existing != data:
+                if existing["provenance"] != data or existing["candidate"] != diff:
                     raise IntakeError(409, "ATTEMPT_ALREADY_RECORDED", "This worker generation already has a candidate")
                 return
             connection.execute(attempts.insert().values(
-                id=attempt.id, job_id=lease.job_id, generation=lease.generation, provenance=data, created_at=current,
+                id=attempt.id, job_id=lease.job_id, generation=lease.generation, provenance=data,
+                candidate=diff, created_at=current,
             ))
             self._change(connection, row, "RUNNING", "LEASED", "PATCH_ATTEMPT_RECORDED", {"attempt_id": attempt.id})
 
@@ -219,7 +223,8 @@ class WorkerStore(IntakeStore):
                 ).mappings().first()
                 supplied_hash = sha256(diff) if diff is not None else None
                 if (accepted and accepted["sha256"] == supplied_hash
-                        and canonical_json(accepted["report"]) == canonical_json(report)):
+                        and canonical_json({key: value for key, value in accepted["report"].items()
+                                            if key != "verification"}) == canonical_json(report)):
                     return
             row, _, current = self._lease(connection, lease)
             if report is None:
@@ -231,18 +236,20 @@ class WorkerStore(IntakeStore):
             if report["verdict"] in {"VERIFIED", "VALIDATED"} and diff is None:
                 raise ValueError("A successful evaluation requires its exact patch bytes")
             if diff is not None:
-                registered = connection.scalar(select(attempts.c.provenance).where(
+                registered = connection.execute(select(attempts.c.provenance, attempts.c.candidate).where(
                     attempts.c.job_id == lease.job_id, attempts.c.generation == lease.generation,
-                ))
-                if registered != attempt:
+                )).mappings().one_or_none()
+                if registered is None or registered["provenance"] != attempt or registered["candidate"] != diff:
                     raise ValueError("Evaluation has no matching immutable candidate for this worker generation")
                 policy = connection.scalar(select(execution_authorizations.c.sandbox_policy).where(
                     execution_authorizations.c.id == row["authorization_id"],
                 ))
                 validate_evaluation(report, diff, job_id=lease.job_id.hex, generation=lease.generation,
                                     image_digest=policy.get("sandbox_image_digest"))
+                session = connection.execute(session_select().where(repair_sessions.c.id == row["session_id"]))
+                report = {**report, "verification": manifest(report, session_view(session.mappings().one()), current)}
             elif attempt is not None or (report["verdict"], report["reason"]) not in {
-                ("FAILED", "PATCH_REJECTED"), ("UNVERIFIED", "ASSESSMENT_BLOCKED"),
+                ("FAILED", "PATCH_REJECTED"), ("FAILED", "NO_ACCEPTABLE_PATCH"), ("UNVERIFIED", "ASSESSMENT_BLOCKED"),
             }:
                 raise ValueError("No-candidate evaluation reason is invalid")
             connection.execute(evaluations.insert().values(
@@ -301,6 +308,13 @@ class WorkerStore(IntakeStore):
                             or any(test.get("attempt_id") != outcome["attempt_id"] for test in report["tests"])
                         ))):
                     raise IntakeError(409, "EVIDENCE_SCOPE_MISMATCH", "The stored evidence did not match this repair")
+                verification = report.get("verification")
+                if verification and (verification.get("session_id") != str(session_id)
+                        or verification.get("patch_attempt_id") != outcome["attempt_id"]
+                        or attempt is None or verification.get("candidate_diff_sha256") != attempt["diff_sha256"]
+                        or verification.get("computed_verdict") != report["verdict"]
+                        or any(verification.get(key) != value for key, value in snapshot["target"].items())):
+                    raise IntakeError(409, "EVIDENCE_SCOPE_MISMATCH", "The verification manifest did not match this repair")
             snapshot.update(reason=outcome["reason"], report=report, expires_at=outcome["expires_at"])
         return snapshot
 
@@ -311,6 +325,9 @@ class WorkerStore(IntakeStore):
             connection.execute(artifacts.update().where(
                 artifacts.c.expires_at <= current, artifacts.c.content.is_not(None),
             ).values(content=None))
+            connection.execute(attempts.update().where(
+                attempts.c.created_at <= current - ARTIFACT_TTL, attempts.c.candidate.is_not(None),
+            ).values(candidate=None))
             expired = connection.execute(
                 select(worker_jobs.c.id, worker_jobs.c.session_id, repair_sessions.c.authorization_id)
                 .join(outcomes, outcomes.c.job_id == worker_jobs.c.id)
@@ -337,8 +354,14 @@ class WorkerStore(IntakeStore):
 
     def diff(self, principal: str, session_id: UUID, attempt_id: str | None = None,
              *, target_id: str | None = None) -> bytes:
+        diff, _ = self.patch_download(principal, session_id, attempt_id, target_id=target_id)
+        return diff
+
+    def patch_download(self, principal: str, session_id: UUID, attempt_id: str | None = None,
+                       *, target_id: str | None = None) -> tuple[bytes, dict | None]:
         snapshot = self.details(principal, session_id, target_id=target_id)
-        attempt = (snapshot.get("report") or {}).get("attempt")
+        report = snapshot.get("report") or {}
+        attempt = report.get("attempt")
         if not attempt or (attempt_id is not None and attempt_id != attempt["id"]):
             raise IntakeError(404, "DIFF_UNAVAILABLE", "There is no policy-cleared patch for this session")
         with self.engine.connect() as connection:
@@ -351,7 +374,7 @@ class WorkerStore(IntakeStore):
                 raise IntakeError(410, "DIFF_EXPIRED", "The exact patch has expired")
             if row["sha256"] != attempt["diff_sha256"] or sha256(row["content"]) != row["sha256"]:
                 raise IntakeError(409, "DIFF_INTEGRITY_FAILURE", "The stored patch did not match its recorded hash")
-            return row["content"]
+            return row["content"], report.get("verification")
 
     def events(self, principal: str, session_id: UUID, cursor: int, *, target_id: str | None = None):
         snapshot = self.session(principal, session_id, target_id=target_id)

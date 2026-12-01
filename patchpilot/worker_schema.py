@@ -58,6 +58,7 @@ attempts = Table(
     Column("job_id", Uuid, nullable=False),
     Column("generation", Integer, nullable=False),
     Column("provenance", json_data, nullable=False),
+    Column("candidate", LargeBinary),
     Column("created_at", DateTime(timezone=True), nullable=False),
     UniqueConstraint("job_id", "generation", name="uq_patch_attempt_generation"),
     ForeignKeyConstraint(["job_id", "generation"], [leases.c.job_id, leases.c.generation]),

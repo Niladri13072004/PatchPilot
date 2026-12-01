@@ -1,5 +1,7 @@
 """Run only the approved fixture checks inside disposable Linux containers."""
 
+from base64 import b64encode
+from copy import copy
 from dataclasses import dataclass
 import json
 import os
@@ -11,29 +13,19 @@ from threading import Event, Lock
 import time
 from uuid import uuid4
 
-from .fixture import sha256
+from .fixture import PatchRejected, expected_git_diff, sha256
+from .fixture_git import FixtureRevision
+from .fixture_harness import APPLY_COMMANDS, CHECKOUT_COMMANDS, HARNESS
 
 
-HARNESS = """import json, sys
-
-scope = {"__builtins__": {"int": int}}
-exec(compile(source, "cartons.py", "exec", dont_inherit=True), scope)
-try:
-    observed = scope["cartons_for"](count, capacity)
-except ArithmeticError:
-    observed = None
-passed = type(observed) is int and observed == expected
-if type(observed) is not int or not -1000000 <= observed <= 1000000:
-    observed = None
-print(json.dumps({"observed": observed}))
-sys.exit(0 if passed else 1)
-"""
-PYTHON_CHECK = ("python", "-I", "-B", "-")
-IMAGE_PATTERN = r"(?:(?:docker\.io/)?library/)?python@sha256:[0-9a-f]{64}"
+CHECK_TIMEOUT = 45
+DOCKER_TIMEOUT = 45
+PYTHON_CHECK = ("timeout", "-s", "KILL", str(CHECK_TIMEOUT), "python", "-I", "-B", "-")
+IMAGE_PATTERN = r"(?:[a-z0-9][a-z0-9./:_-]*@)?sha256:[0-9a-f]{64}"
 ISOLATION_FLAGS = (
     "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
     "--user=65534:65534", "--memory=128m", "--memory-swap=128m", "--pids-limit=32",
-    "--cpus=0.5", "--log-driver=none",
+    "--cpus=0.5", "--log-driver=none", "--tmpfs=/work:rw,noexec,nosuid,nodev,size=4m,mode=1777",
 )
 
 
@@ -52,6 +44,11 @@ class CheckResult:
     exit_code: int
     duration_ms: int
     execution_binding: str
+    run_id: str
+    checkout_sha: str
+    applied_diff_sha256: str | None
+    stdout: str
+    stderr: str
 
 
 class DockerSandbox:
@@ -62,20 +59,33 @@ class DockerSandbox:
         if not self.docker and not self.ssh:
             raise SandboxError("A running Linux Docker engine is required and docker is not on PATH")
         if not re.fullmatch(IMAGE_PATTERN, image):
-            raise SandboxError("PATCHPILOT_SANDBOX_IMAGE must pin the official Python image by digest")
+            raise SandboxError("PATCHPILOT_SANDBOX_IMAGE must pin the approved fixture runtime by digest or image ID")
         self.image = image
-        self.image_digest = image.split("@", 1)[1]
+        self.image_digest = image.rsplit("@", 1)[-1]
         self.scope = scope
         self.cancelled = Event()
         self.creation_lock = Lock()
-        info = self._docker("info", "--format", "{{.OSType}}", timeout=15)
+        info = self._docker("version", "--format", "{{.Server.Os}}", timeout=DOCKER_TIMEOUT)
         if info.returncode != 0 or info.stdout.strip() != "linux":
             raise SandboxError("Docker is unavailable or is not running Linux containers")
-        inspected = self._docker("image", "inspect", "--format", "{{.Os}} {{.Id}}", image, timeout=15)
-        match = re.fullmatch(r"linux (sha256:[0-9a-f]{64})", inspected.stdout.strip())
+        inspected = self._docker(
+            "image", "inspect", "--format", '{{.Os}} {{.Id}} {{index .Config.Labels "studio.patchpilot.fixture-runtime"}}',
+            image, timeout=DOCKER_TIMEOUT,
+        )
+        match = re.fullmatch(r"linux (sha256:[0-9a-f]{64}) git-v1", inspected.stdout.strip())
         if inspected.returncode != 0 or match is None:
-            raise SandboxError("Pull the configured digest-pinned Python image before starting a run")
+            raise SandboxError("Build or pull the pinned PatchPilot fixture runtime before starting a run")
         self.image_id = match[1]
+        if "@" not in image and self.image_id != self.image_digest:
+            raise SandboxError("The loaded fixture runtime does not match its pinned image ID")
+
+    def with_scope(self, scope: str) -> "DockerSandbox":
+        """Reuse the resolved immutable runtime and keep job cancellation state private."""
+        scoped = copy(self)
+        scoped.scope = scope
+        scoped.cancelled = Event()
+        scoped.creation_lock = Lock()
+        return scoped
 
     def _docker(self, *args: str, timeout: int, text: str | None = None):
         # These values belong to the controller. The container gets no host
@@ -100,7 +110,7 @@ class DockerSandbox:
             raise SandboxError("Docker could not be started") from None
 
     def _names(self, *filters: str) -> list[str]:
-        result = self._docker("ps", "--all", *filters, "--format", "{{.Names}}", timeout=15)
+        result = self._docker("ps", "--all", *filters, "--format", "{{.Names}}", timeout=DOCKER_TIMEOUT)
         if result.returncode != 0:
             raise SandboxError("Docker could not confirm fixture container cleanup")
         return result.stdout.splitlines()
@@ -115,20 +125,29 @@ class DockerSandbox:
             for name in self._names(*filters):
                 if not re.fullmatch(r"patchpilot-fixture-[0-9a-f]{32}", name):
                     raise SandboxError("Unexpected container in the worker scope")
-                self._docker("rm", "--force", name, timeout=15)
+                self._docker("rm", "--force", name, timeout=DOCKER_TIMEOUT)
             if self._names(*filters):
                 raise SandboxError("Docker could not confirm fixture container cleanup")
 
-    def check(self, source: str, check: dict, *, execution_binding: str) -> CheckResult:
+    def check(self, revision: FixtureRevision, check: dict, *, execution_binding: str,
+              candidate: str | None = None, patched_source: str | None = None) -> CheckResult:
         if not re.fullmatch(r"[0-9a-f]{64}", execution_binding):
             raise SandboxError("A check must have a frozen execution binding")
-        if len(source.encode("utf-8")) > 4096:
-            raise SandboxError("Fixture source exceeds the sandbox input limit")
-        name = f"patchpilot-fixture-{uuid4().hex}"
-        script = (
-            f"source = {source!r}\ncount = {check['count']!r}\n"
-            f"capacity = {check['capacity']!r}\nexpected = {check['expected']!r}\n{HARNESS}"
-        )
+        updated = revision.source if patched_source is None else patched_source
+        expected_diff = None if candidate is None else expected_git_diff(revision.source, updated)
+        expected_applied = sha256(expected_diff) if expected_diff is not None else None
+        if len(revision.bundle) > 16 * 1024 or len(updated.encode("utf-8")) > 4096:
+            raise SandboxError("Fixture inputs exceed the sandbox limit")
+        run_id = uuid4().hex
+        name = f"patchpilot-fixture-{run_id}"
+        payload = {
+            "bundle": b64encode(revision.bundle).decode("ascii"), "base_commit": revision.commit_sha,
+            "baseline_sha256": sha256(revision.source), "expected_source_sha256": sha256(updated),
+            "candidate": candidate, "expected_diff": expected_diff, "checkout_commands": CHECKOUT_COMMANDS,
+            "apply_commands": APPLY_COMMANDS, "count": check["count"], "capacity": check["capacity"],
+            "expected": check["expected"],
+        }
+        script = "".join(f"{key} = {value!r}\n" for key, value in payload.items()) + HARNESS
         start = time.monotonic()
         try:
             with self.creation_lock:
@@ -137,34 +156,41 @@ class DockerSandbox:
                 labels = ("--label", f"studio.patchpilot.scope={self.scope}") if self.scope else ()
                 create = self._docker(
                     "create", "--name", name, "--interactive", "--pull=never", *labels,
-                    *ISOLATION_FLAGS, self.image_id, *PYTHON_CHECK, timeout=15,
+                    *ISOLATION_FLAGS, self.image_id, *PYTHON_CHECK, timeout=DOCKER_TIMEOUT,
                 )
             if create.returncode != 0:
                 raise SandboxError("Docker could not create the isolated fixture container")
-            run = self._docker("start", "--attach", "--interactive", name, text=script, timeout=30)
+            run = self._docker("start", "--attach", "--interactive", name, text=script,
+                               timeout=CHECK_TIMEOUT + DOCKER_TIMEOUT)
             duration_ms = round((time.monotonic() - start) * 1000)
         finally:
-            removed = self._docker("rm", "--force", name, timeout=15)
+            removed = self._docker("rm", "--force", name, timeout=DOCKER_TIMEOUT)
             if removed.returncode != 0:
                 # Container creation can fail before its unique name exists.
                 names = self._docker(
                     "ps", "--all", "--filter", f"name={name}",
-                    "--format", "{{.Names}}", timeout=15,
+                    "--format", "{{.Names}}", timeout=DOCKER_TIMEOUT,
                 )
                 if names.returncode != 0 or name in names.stdout.splitlines():
                     raise SandboxError("Docker could not confirm fixture container cleanup")
-        if run.returncode not in {0, 1} or len(run.stdout) > 256:
+        if run.returncode == 40:
+            raise PatchRejected("Isolated Git application or the resulting diff failed its integrity check")
+        if run.returncode not in {0, 1} or len(run.stdout) > 512 or run.stderr:
             raise SandboxError("Fixture execution did not produce an admissible test result")
         try:
             raw = json.loads(run.stdout)
             observed = raw["observed"]
         except (ValueError, KeyError, TypeError):
             raise SandboxError("Fixture did not emit its expected evidence record") from None
-        if observed is not None and type(observed) is not int:
+        if (observed is not None and type(observed) is not int) or raw != {
+            "observed": observed, "commit": revision.commit_sha, "source_sha256": sha256(updated),
+            "applied_diff_sha256": expected_applied,
+        }:
             raise SandboxError("Fixture emitted an invalid observation")
         if (run.returncode == 0) != (observed == check["expected"]):
             raise SandboxError("Fixture output conflicts with its exit status")
         return CheckResult(
             check["id"], "PASSED" if run.returncode == 0 else "FAILED", observed,
-            sha256(source), self.image_digest, self.image_id, run.returncode, duration_ms, execution_binding,
+            raw["source_sha256"], self.image_digest, self.image_id, run.returncode, duration_ms, execution_binding,
+            run_id, raw["commit"], raw["applied_diff_sha256"], run.stdout, run.stderr,
         )

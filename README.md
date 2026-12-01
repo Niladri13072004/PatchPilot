@@ -6,16 +6,18 @@ PatchPilot proposes a code patch and evaluates it against independently recorded
 
 Requirements are Python 3.12 or newer, Git, a running Linux Docker engine, and an OpenRouter key. Set `OPENROUTER_API_KEY` in the process environment, or create an ignored `.env.local` from `.env.example` and configure it locally. `OPENROUTER_MODEL` overrides the default router. The adapter requests structured output and zero-data-retention routing. [OpenRouter API documentation](https://openrouter.ai/docs/api/reference/overview)
 
-Pull a versioned official Python image, then set `PATCHPILOT_SANDBOX_IMAGE` to its repository digest. Example for PowerShell:
+Build the Git-enabled fixture runtime on the trusted Linux Docker host, then set `PATCHPILOT_SANDBOX_IMAGE` to the built image's immutable ID. Example for PowerShell:
 
 ```powershell
-docker pull python:3.12.16-alpine3.24
-$env:PATCHPILOT_SANDBOX_IMAGE = docker image inspect --format '{{index .RepoDigests 0}}' python:3.12.16-alpine3.24
+docker build -f Dockerfile.fixture -t patchpilot-fixture:git-v1 .
+$env:PATCHPILOT_SANDBOX_IMAGE = docker image inspect --format '{{.Id}}' patchpilot-fixture:git-v1
 python -m patchpilot doctor
 python -m patchpilot repair --authorize-openrouter
 ```
 
-The runner reads its baseline from the approved Git commit and records the commit SHA, exact candidate diff hash, frozen check hashes, and container image in `.patchpilot/runs/<attempt-id>/report.json`. Run `python -m patchpilot fixture-bundle` to export the commit locally under `.patchpilot/fixtures/`. The bundle contains only the test fixture and its approved check profile.
+The runner reads its baseline from the approved Git commit and records the commit SHA, exact candidate diff hash, frozen check hashes, and container image in `.patchpilot/runs/<attempt-id>/report.json`. Run `python -m patchpilot fixture-bundle` to export the commit locally under `.patchpilot/fixtures/`. The bundle contains only the test fixture and its approved check profile. Follow the [demo runbook](docs/demo-runbook.md) for the durable API workflow and offline replay of the exact download. The [security model](docs/security-model.md) documents provider data flow, sandbox limits, and retention.
+
+The local [GitHub Actions workflow](.github/workflows/verify-fixture.yml) defines a manual Linux Docker verification run for a future repository setup. It requires a separately configured repository secret. Only the candidate and report are selected for artifact upload when the workflow runs.
 
 ## GitHub issue preflight and repair queue
 
@@ -36,7 +38,7 @@ To queue a repair, send the `preflight_id`, the displayed SHA as `confirmed_base
 
 ## Local Studio and worker
 
-On a Linux Docker host, set `POSTGRES_PASSWORD`, `DATABASE_URL` pointing to `127.0.0.1:5432`, `PATCHPILOT_SANDBOX_IMAGE`, and `OPENROUTER_API_KEY` in the operator environment. Pull the pinned Python image on the host, then run `docker compose up --build`. The Compose services use Linux host networking. The API, database, and browser entry point bind to loopback, and the trusted worker alone mounts the Docker socket.
+On a Linux Docker host, set `POSTGRES_PASSWORD`, `DATABASE_URL` pointing to `127.0.0.1:5432`, `PATCHPILOT_SANDBOX_IMAGE`, and `OPENROUTER_API_KEY` in the operator environment. Build and pin the fixture runtime as above, then run `docker compose up --build`. The Compose services use Linux host networking. The API, database, and browser entry point bind to loopback, and the trusted worker alone mounts the Docker socket.
 
 For manual development, start a dedicated PostgreSQL instance, set `DATABASE_URL`, and apply the migrations above. Start the API and launch the worker in a separate process with access to the approved Linux Docker engine.
 
@@ -44,7 +46,7 @@ For manual development, start a dedicated PostgreSQL instance, set `DATABASE_URL
 python -m patchpilot.worker
 ```
 
-Set the worker's `PATCHPILOT_SANDBOX_IMAGE` to the official Python repository digest you pulled and supply the OpenRouter key to the worker. Keep the API and web processes separate from the Docker socket. For a trusted Docker engine in a private Linux VM, the worker can use `PATCHPILOT_DOCKER_SSH_CONFIG` with the SSH alias `patchpilot-worker` and an account permitted to run Docker with `sudo -n`.
+Supply the same immutable fixture image ID to the worker and API, and the OpenRouter key to the worker. A digest-pinned registry reference to the built fixture image also works. Keep the API and web processes separate from the Docker socket. For a trusted Docker engine in a private Linux VM, the worker can use `PATCHPILOT_DOCKER_SSH_CONFIG` with the SSH alias `patchpilot-worker` and an account permitted to run Docker with `sudo -n`.
 
 Set `PATCHPILOT_LOCAL_FIXTURE=1` and the same image pin in the local API's environment to expose the bundled development fixture. This preview uses the built-in Git commit and asks for the same execution and provider confirmation. The GitHub preflight endpoint keeps its own GitHub identity checks.
 
@@ -61,6 +63,8 @@ Open [PatchPilot Studio](http://127.0.0.1:3000). Preview the bundled development
 
 `GET /api/v1/repairs` lists the current visitor's retained sessions. Each session contains its original repository ID and name, issue number and canonical URL, target ref, and pinned commit in `target`. The web app sends the returned `target_id` on session and evidence requests. A mismatched target returns `REPAIR_TARGET_MISMATCH`.
 
-Use `npm run lint`, `npm run typecheck`, and `npm run build` to check the frontend.
+Use `npm run lint`, `npm run typecheck`, and `npm run build` to check the frontend. After installing the Python API dependencies and running `npx playwright install chromium`, run `npm run test:browser` in `studio`. The browser tests start their own local services and use deterministic GitHub and sandbox data.
+
+Run controller and API tests with `python -B -m unittest discover -s tests -v` after installing the API dependencies. Set `PATCHPILOT_TEST_DATABASE_URL` to run the concurrency test against a dedicated PostgreSQL test database. The test creates and removes its own uniquely named schema.
 
 See [implementation status](docs/implementation-status.md) for actual progress and blockers and the [specification](PATCHPILOT_STUDIO_CODING_AGENT_SPEC.md) for the full design.

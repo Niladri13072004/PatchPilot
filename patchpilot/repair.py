@@ -7,10 +7,11 @@ import re
 from typing import Callable
 from uuid import uuid4
 
-from .fixture import canonical_json, load_fixture, sha256, target_symbol, validate_candidate
+from .fixture import canonical_json, expected_git_diff, load_fixture, sha256, target_symbol, validate_candidate
 from .fixture_git import BASE_COMMIT, load_revision
+from .fixture_harness import APPLY_COMMANDS, CHECKOUT_COMMANDS, HARNESS
 from .openrouter import propose
-from .sandbox import CheckResult, DockerSandbox, HARNESS, ISOLATION_FLAGS, PYTHON_CHECK
+from .sandbox import CHECK_TIMEOUT, CheckResult, DockerSandbox, ISOLATION_FLAGS, PYTHON_CHECK
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class Attempt:
     image_id: str
     baseline_source_sha256: str
     patched_source_sha256: str
+    expected_applied_diff_sha256: str
     job_id: str | None = None
     lease_generation: int | None = None
 
@@ -38,7 +40,8 @@ class Evidence:
 
 def proof_hash(checks: object) -> str:
     return sha256(canonical_json({
-        "harness": HARNESS, "invocation": PYTHON_CHECK, "isolation": ISOLATION_FLAGS, "checks": checks,
+        "harness": HARNESS, "checkout": CHECKOUT_COMMANDS, "apply": APPLY_COMMANDS,
+        "invocation": PYTHON_CHECK, "isolation": ISOLATION_FLAGS, "timeout": CHECK_TIMEOUT, "checks": checks,
     }))
 
 
@@ -49,6 +52,7 @@ def check_binding(attempt: Attempt, stage: str, check: dict) -> str:
         # cannot yet exist, but all other inputs to the baseline are already fixed.
         identity.pop("diff_sha256")
         identity.pop("patched_source_sha256")
+        identity.pop("expected_applied_diff_sha256")
     return sha256(canonical_json({"inputs": identity, "stage": stage, "check": check}))
 
 
@@ -64,13 +68,28 @@ def verdict(attempt: Attempt, evidence: list[Evidence], profile: dict) -> tuple[
             or proof_hash(profile["regressions"]) != attempt.regression_profile_sha256
             or len(evidence) != len(expected)):
         return "UNVERIFIED", "MISSING_OR_MISMATCHED_EVIDENCE"
+    run_ids = set()
     for entry, (stage, check, source_hash) in zip(evidence, expected):
         result = entry.result
+        applied = None if stage == "BASELINE" else attempt.expected_applied_diff_sha256
         if (entry.attempt != attempt or entry.stage != stage or result.check_id != check["id"]
                 or result.source_sha256 != source_hash or result.image_digest != attempt.image_digest
-                or result.image_id != attempt.image_id
+                or result.image_id != attempt.image_id or result.checkout_sha != attempt.base_commit_sha
+                or result.applied_diff_sha256 != applied or not re.fullmatch(r"[0-9a-f]{32}", result.run_id)
+                or result.run_id in run_ids
                 or result.execution_binding != check_binding(attempt, stage, check)):
             return "UNVERIFIED", "PROVENANCE_MISMATCH"
+        run_ids.add(result.run_id)
+        try:
+            output = json.loads(result.stdout)
+        except (ValueError, TypeError):
+            return "UNVERIFIED", "INCONSISTENT_TEST_RESULT"
+        if (len(result.stdout) > 512 or result.stderr or result.duration_ms < 0 or output != {
+            "observed": result.observed, "commit": result.checkout_sha, "source_sha256": source_hash,
+            "applied_diff_sha256": applied,
+        } or type(output["observed"]) is not type(result.observed)
+                or (result.observed is not None and type(result.observed) is not int)):
+            return "UNVERIFIED", "INCONSISTENT_TEST_RESULT"
         if result.status in {"PASSED", "FAILED"}:
             passed = result.exit_code == 0 and result.observed == check["expected"]
             failed = result.exit_code == 1 and result.observed != check["expected"]
@@ -91,7 +110,7 @@ def verdict(attempt: Attempt, evidence: list[Evidence], profile: dict) -> tuple[
 def evaluate_repair(
     sandbox: DockerSandbox, stage: Callable[[str], None] = lambda name: None,
     *, job_id: str | None = None, lease_generation: int | None = None,
-    on_attempt: Callable[[Attempt], None] = lambda attempt: None,
+    on_attempt: Callable[[Attempt, bytes], None] = lambda attempt, diff: None,
 ) -> tuple[dict, bytes]:
     revision = load_revision()
     source, profile = revision.source, revision.profile
@@ -99,11 +118,11 @@ def evaluate_repair(
     reproducer = profile["reproducer"]
     baseline_plan = Attempt(
         uuid4().hex, revision.commit_sha, revision.snapshot_sha256, "", proof_hash(reproducer),
-        proof_hash(profile["regressions"]), sandbox.image_digest, sandbox.image_id, sha256(source), "",
+        proof_hash(profile["regressions"]), sandbox.image_digest, sandbox.image_id, sha256(source), "", "",
         job_id, lease_generation,
     )
     stage("BASELINE")
-    baseline = sandbox.check(source, reproducer, execution_binding=check_binding(baseline_plan, "BASELINE", reproducer))
+    baseline = sandbox.check(revision, reproducer, execution_binding=check_binding(baseline_plan, "BASELINE", reproducer))
     stage("PROPOSING_PATCH")
     proposal = propose({
         "issue": profile["issue"],
@@ -115,13 +134,16 @@ def evaluate_repair(
         },
     })
     diff = proposal["unified_diff"]
+    candidate = diff.encode("utf-8")
     patched = validate_candidate(source, diff)
-    attempt = replace(baseline_plan, diff_sha256=sha256(diff), patched_source_sha256=sha256(patched))
-    on_attempt(attempt)
+    attempt = replace(baseline_plan, diff_sha256=sha256(candidate), patched_source_sha256=sha256(patched),
+                      expected_applied_diff_sha256=sha256(expected_git_diff(source, patched)))
+    on_attempt(attempt, candidate)
     stage("VERIFYING_PATCH")
 
     def evaluate(stage: str, check: dict) -> Evidence:
-        result = sandbox.check(patched, check, execution_binding=check_binding(attempt, stage, check))
+        result = sandbox.check(revision, check, execution_binding=check_binding(attempt, stage, check),
+                               candidate=diff, patched_source=patched)
         return Evidence(attempt, stage, result)
 
     evidence = [
@@ -136,14 +158,16 @@ def evaluate_repair(
         "reason": reason,
         "provider": "OpenRouter",
         "model": proposal["model"] if safe_model_id(proposal["model"]) else "withheld",
+        "provider_response_id": proposal.get("provider_response_id"),
         "attempt": asdict(attempt),
         "issue": profile["issue"],
         "suspect": symbol,
         "approved_invocation": PYTHON_CHECK,
+        "diff_format": "raw-candidate; applied diff uses Git full-index headers and three context lines",
         "tests": [{"attempt_id": entry.attempt.id, "stage": entry.stage, **asdict(entry.result)}
                   for entry in evidence],
     }
-    return report, diff.encode("utf-8")
+    return report, candidate
 
 
 def safe_model_id(model: str) -> bool:
@@ -158,7 +182,8 @@ def validate_evaluation(report: dict, diff: bytes, *, job_id: str, generation: i
     if (attempt.job_id != job_id or attempt.lease_generation != generation
             or attempt.base_commit_sha != BASE_COMMIT or attempt.base_snapshot_sha256 != snapshot
             or attempt.diff_sha256 != sha256(diff) or attempt.image_digest != image_digest
-            or attempt.baseline_source_sha256 != sha256(source) or attempt.patched_source_sha256 != sha256(patched)):
+            or attempt.baseline_source_sha256 != sha256(source) or attempt.patched_source_sha256 != sha256(patched)
+            or attempt.expected_applied_diff_sha256 != sha256(expected_git_diff(source, patched))):
         raise ValueError("Evaluation provenance differs from the authorized fixture and lease")
     evidence = []
     for entry in report["tests"]:
@@ -166,14 +191,20 @@ def validate_evaluation(report: dict, diff: bytes, *, job_id: str, generation: i
         if data.pop("attempt_id") != attempt.id:
             raise ValueError("Test references a different patch attempt")
         evidence.append(Evidence(attempt, data.pop("stage"), CheckResult(**data)))
-    if verdict(attempt, evidence, profile) != (report["verdict"], report["reason"]):
+    actual = verdict(attempt, evidence, profile)
+    if actual[1] in {"MISSING_OR_MISMATCHED_EVIDENCE", "PROVENANCE_MISMATCH", "INCONSISTENT_TEST_RESULT"}:
+        raise ValueError("Publishing requires complete, consistent test-run observations")
+    if actual != (report["verdict"], report["reason"]):
         raise ValueError("Published verdict differs from the independently evaluated result")
 
 
 def repair(sandbox: DockerSandbox, output_root: Path) -> tuple[Path, str]:
-    report, diff = evaluate_repair(sandbox)
+    def save_candidate(attempt: Attempt, diff: bytes) -> None:
+        folder = output_root / attempt.id
+        folder.mkdir(parents=True, exist_ok=False)
+        (folder / "candidate.patch").write_bytes(diff)
+
+    report, _ = evaluate_repair(sandbox, on_attempt=save_candidate)
     folder = output_root / report["attempt"]["id"]
-    folder.mkdir(parents=True, exist_ok=False)
-    (folder / "candidate.patch").write_bytes(diff)
     (folder / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return folder, report["verdict"]

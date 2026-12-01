@@ -34,15 +34,26 @@ def run_job(store, lease, authorization, sandbox):
         report, diff = evaluate_repair(
             sandbox, lambda stage: store.progress(lease, stage),
             job_id=lease.job_id.hex, lease_generation=lease.generation,
-            on_attempt=lambda attempt: store.record_attempt(lease, attempt),
+            on_attempt=lambda attempt, diff: store.record_attempt(lease, attempt, diff),
         )
         return report, diff, None
     except PatchRejected:
         return {"verdict": "FAILED", "reason": "PATCH_REJECTED", "attempt": None, "tests": []}, None, None
-    except ProviderError:
-        return {"verdict": "UNVERIFIED", "reason": "ASSESSMENT_BLOCKED", "attempt": None, "tests": []}, None, None
-    except SandboxError:
+    except ProviderError as error:
+        verdict, reason = ("FAILED", "NO_ACCEPTABLE_PATCH") if error.outcome == "MODEL_NO_PATCH" else (
+            "UNVERIFIED", "ASSESSMENT_BLOCKED")
+        return {"verdict": verdict, "reason": reason, "provider_outcome": error.outcome,
+                "attempt": None, "tests": []}, None, None
+    except SandboxError as error:
+        LOG.warning("Isolated fixture operation failed for job %s: %s", lease.job_id, error)
         return None, None, "ISOLATED_EXECUTION_FAILED"
+
+
+def run_and_check_cleanup(store, lease, authorization, sandbox):
+    outcome = run_job(store, lease, authorization, sandbox)
+    if sandbox._names("--filter", f"label=studio.patchpilot.scope={sandbox.scope}"):
+        raise SandboxError("Resources still exist for the generation")
+    return outcome
 
 
 def serve() -> None:
@@ -82,16 +93,18 @@ def serve() -> None:
                 continue
             lease, authorization = claimed
             scope = f"{lease.job_id.hex}-{lease.generation}"
+            sandbox = runtime.with_scope(scope)
             try:
-                sandbox = DockerSandbox(image, scope=scope)
-                result = executor.submit(run_job, store, lease, authorization, sandbox)
+                result = executor.submit(run_and_check_cleanup, store, lease, authorization, sandbox)
                 while not result.done():
                     store.heartbeat(lease)
                     sleep(1)
                 report, diff, error = result.result()
-                if sandbox._names("--filter", f"label=studio.patchpilot.scope={scope}"):
-                    raise SandboxError("Resources still exist for the generation")
-                store.finish(lease, report, diff, error)
+                try:
+                    store.finish(lease, report, diff, error)
+                except ValueError:
+                    LOG.error("Rejected incomplete or mismatched evidence for job %s", lease.job_id)
+                    store.finish(lease, None, None, "EVIDENCE_REJECTED")
             except IntakeError as error:
                 if error.code != "STALE_LEASE":
                     raise
@@ -100,7 +113,8 @@ def serve() -> None:
                     store.reconciled(lease.job_id, lease.generation)
                 except SandboxError:
                     LOG.warning("Waiting for cleanup of generation %s", scope)
-            except SandboxError:
+            except SandboxError as error:
+                LOG.warning("Runtime cleanup required for job %s: %s", lease.job_id, error)
                 store.needs_cleanup(lease)
 
 
