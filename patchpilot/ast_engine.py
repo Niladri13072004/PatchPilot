@@ -140,6 +140,12 @@ def _memory_limit(size):
     """Set a hard process memory limit before loading grammars into the parser."""
     if os.name == 'posix':
         import resource
+        if sys.platform.startswith('linux'):
+            # RLIMIT_AS constrains new mappings. Linux permits setting it below
+            # existing mappings, which can still serve allocations from free arenas.
+            pages = int(Path('/proc/self/statm').read_text(encoding='ascii').split()[0])
+            if pages * os.sysconf('SC_PAGE_SIZE') > size:
+                raise MemoryError('Parser already exceeds its address space budget')
         resource.setrlimit(resource.RLIMIT_AS, (size, size))
         return None
     if os.name != 'nt':
