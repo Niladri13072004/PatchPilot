@@ -62,9 +62,23 @@ def main():
             assert snapshot['reproduction']['verdict'] == 'REPRODUCED', snapshot['reproduction']['reason']
             assert snapshot['reproduction']['execution']['source_sha256'] == result['scope']['source_sha256']
             assert client.get(f'/api/v1/repairs/{session_id}/analysis?target_id=' + '0'*64).status_code == 404
+            localization = result['defect_localization']
+            assert localization['status'] == 'RANKED', localization
+            assert localization['session_id'] == str(session_id) and localization['generation'] == lease.generation
+            assert localization['workspace_attempt_id'] == analysis['workspace_attempt_id']
+            assert localization['source_sha256'] == file['source_sha256'] == result['scope']['source_sha256']
+            assert localization['reproduction_artifact_digest'] == snapshot['reproduction']['execution']['artifact_digest']
+            assert len(localization['failed_scenarios']) == len(localization['control_scenarios']) == 3
+            candidate = localization['candidates'][0]
+            assert (candidate['symbol'], candidate['start_line']) == ('appAllowsHistoryRetry', 13083), candidate
+            assert candidate['execution_path']['caller'] == 'recoverConversationLoad'
+            assert candidate['execution_path']['guard_line'] == 13188
+            assert candidate['execution_path']['action_line'] == 13193
+            assert candidate['execution_path']['action'] == 'retry.click'
             print(json.dumps({'session_id': str(session_id), 'generation': lease.generation,
                               'status': analysis['status'], 'symbol_count': len(file['symbols']),
-                              'candidates': result['localization'], 'scope': result['scope']}))
+                              'top_candidate': candidate, 'scope': result['scope'],
+                              'reproduction_run_id': localization['reproduction_run_id']}))
         engine.dispose()
 
 

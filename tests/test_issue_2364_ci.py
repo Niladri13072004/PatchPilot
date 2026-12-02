@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
@@ -18,6 +18,7 @@ from sqlalchemy import create_engine, select
 
 from patchpilot import reproduction as ci
 from patchpilot.api import create_app
+from patchpilot.ast_engine import parse_file
 from patchpilot.github import PublicIssue
 from patchpilot.github import PublicRepository
 from patchpilot.intake_schema import metadata as intake_schema, worker_jobs
@@ -36,8 +37,7 @@ REQUEST = {'confirmed_base_commit_sha': ci.BASE_SHA, 'authorize_execution': True
 ENDPOINT = '/api/v1/reproductions/issue-2364'
 
 
-def artifact(counts=(0, 1, 1, 1, 1, 0), **changes):
-    source = 'b' * 64
+def artifact(counts=(0, 1, 1, 1, 1, 0), *, source='b' * 64, **changes):
     report = {'repository': ci.REPOSITORY, 'issue_number': ci.ISSUE_NUMBER,
               'base_commit_sha': ci.BASE_SHA, 'source_blob_sha': ci.SOURCE_BLOB,
               'source_sha256': source, 'harness_sha256': 'c' * 64, 'controller_sha': APPROVED.controller_sha,
@@ -192,6 +192,75 @@ class ReproductionLifecycleTests(unittest.TestCase):
         self.assertIsNone(self.client.get(f'/api/v1/repairs/{session}/reproduction').json()['reproduction'])
         self.store.finish_reproduction(lease, 'BLOCKED', 'CI_ARTIFACT_MISSING', None)
         self.assertEqual(self.client.get(f'/api/v1/repairs/{session}').json()['status'], 'ERRORED')
+
+    def test_defect_localization_is_fenced_and_bound_to_reproduced_source(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        repository = PublicRepository(ci.REPOSITORY_ID, ci.REPOSITORY, ci.BASE_SHA, ci.BASE_SHA)
+        source = parse_file('extension/content.js', """function allowDispatch() {
+  const fresh = work.age < work.timeout;
+  if (!fresh) return true;
+  return false;
+}
+function advance() {
+  if (!allowDispatch()) return false;
+  retry.click();
+}
+function nameOnlyHistoryRetry() {}
+function duplicate() {}
+function duplicate() {}
+function ambiguous() {
+  if (!duplicate()) return false;
+  retry.click();
+}
+""", timeout_seconds=30)
+        self.assertEqual(source['parse_status'], 'ok')
+        source_hash = source['source_sha256']
+        result = {'status': 'ok', 'files': [source],
+                  'scope': {'kind': 'pinned_file', 'path': source['path'],
+                            'source_sha256': source_hash, 'git_blob_sha': ci.SOURCE_BLOB}}
+        description = 'A fresh Bridge reply works. A stale reply times out.'
+        for matching in (False, True):
+            with self.subTest(matching=matching), patch.dict(os.environ, {'PATCHPILOT_2364_STATIC_ANALYSIS': '1'}):
+                receipt = self.submit(key=f'localization-{matching}', authorize_static_analysis=True).json()
+                session_id = UUID(receipt['session_id'])
+                lease, _ = self.store.claim(uuid4(), reproduction_only=True)
+                attempt = uuid4()
+                self.store.reserve_workspace(lease, attempt, root, repository)
+                self.store.workspace_lease(lease, attempt, {'DOWNLOADING'}, 'IN_USE')
+                workspace = {'attempt_id': attempt, 'repository_id': ci.REPOSITORY_ID, 'repository': ci.REPOSITORY,
+                             'target_ref': ci.BASE_SHA, 'base_commit_sha': ci.BASE_SHA}
+                self.store.begin_repository_analysis(lease, workspace)
+                self.store.finish_repository_analysis(lease, workspace, result)
+                self.store.workspace_lease(lease, attempt, {'IN_USE'}, 'CLEANED')
+                raw = artifact(source=source_hash) if matching else artifact()
+                verdict, reason, execution = ci.validate_archive(*raw, APPROVED, 1)
+                path = f'/api/v1/repairs/{session_id}/analysis'
+                with patch.object(self.store, '_terminal', side_effect=RuntimeError('forced rollback')):
+                    with self.assertRaisesRegex(RuntimeError, 'forced rollback'):
+                        self.store.finish_reproduction(lease, verdict, reason, execution, description)
+                self.assertNotIn('defect_localization', self.client.get(path).json()['analysis']['result'])
+                self.store.finish_reproduction(lease, verdict, reason, execution, description)
+                analysis = self.client.get(path).json()['analysis']
+                self.assertEqual(analysis, self.client.get(f'/api/v1/repairs/{session_id}').json()['analysis'])
+                report = analysis['result']['defect_localization']
+                self.assertEqual(report['session_id'], str(session_id))
+                self.assertEqual(report['target_id'], receipt['target']['target_id'])
+                self.assertEqual(report['workspace_attempt_id'], str(attempt))
+                self.assertEqual(self.client.get(path + '?target_id=' + '0' * 64).status_code, 404)
+                with self.assertRaisesRegex(IntakeError, 'no longer owns'):
+                    self.store.finish_reproduction(lease, verdict, reason, execution, description)
+                if matching:
+                    self.assertEqual(report['status'], 'RANKED')
+                    self.assertEqual(len(report['failed_scenarios']), 3)
+                    self.assertEqual(len(report['control_scenarios']), 3)
+                    candidate, = report['candidates']
+                    self.assertEqual(candidate['symbol'], 'allowDispatch')
+                    self.assertEqual(candidate['execution_path']['guard_line'], 7)
+                    self.assertEqual(candidate['execution_path']['action_line'], 8)
+                    self.assertIn('timeout', candidate['state_terms'])
+                else:
+                    self.assertEqual(report['reason'], 'REPRODUCTION_SOURCE_MISMATCH')
+                    self.assertEqual(report['candidates'], [])
 
     def test_analysis_pending_recovery_and_stale_localization(self):
         from uuid import UUID

@@ -239,7 +239,22 @@ def reproduction_job(store, lease, authorization):
                 analyze_prepared_workspace(workspace, check, store, lease)
         except (WorkspaceError, GitHubError, OSError) as error:
             raise SandboxError("Pinned analysis workspace requires cleanup") from error
-    return issue2364.collect(approved, lambda: store.workspace_target(lease))
+    evidence = issue2364.collect(approved, lambda: store.workspace_target(lease))
+    if not static_analysis:
+        return evidence
+
+    description = None
+    if evidence[0] == "REPRODUCED":
+        try:
+            details = GitHubClient().issue_details(target["issue_url"], target["base_commit_sha"])
+            issue = details["issue"]
+            if issue2364.matches_target(issue.repository_id, issue.repository, issue.issue_number,
+                                        issue.issue_url, issue.base_commit_sha):
+                description = details["body"]
+        except GitHubError as error:
+            LOG.warning("Issue description unavailable for job %s: %s", lease.job_id, error.code)
+    store.workspace_target(lease)
+    return (*evidence, description)
 
 
 def serve_reproduction():

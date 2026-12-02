@@ -10,6 +10,7 @@ from .fixture import canonical_json, sha256
 from .fixture_git import BASE_COMMIT
 from .intake_schema import execution_authorizations, issue_preflights, repair_sessions, session_events, worker_jobs
 from .intake_store import ACTIVE_STATUSES, IntakeError, IntakeStore, now, session_select, session_view, utc
+from .localization import build_report
 from .manifest import manifest
 from .repair import Attempt, validate_evaluation
 from .repair_target import targets
@@ -37,15 +38,16 @@ def stale() -> IntakeError:
 
 
 class WorkerStore(IntakeStore):
-    def finish_reproduction(self, lease, verdict, reason, execution):
+    def finish_reproduction(self, lease, verdict, reason, execution, issue_description=None):
         if verdict not in {"BLOCKED", "REPRODUCED", "NOT_REPRODUCED"} or (verdict != "BLOCKED" and not execution):
             raise ValueError("Invalid reproduction outcome")
         with self._write() as connection:
             row, _, current = self._lease(connection, lease)
             authorization = connection.scalar(select(execution_authorizations.c.sandbox_policy).where(
                 execution_authorizations.c.id == row["authorization_id"]))
-            target = session_view(connection.execute(session_select().where(
-                repair_sessions.c.id == row["session_id"])).mappings().one())["target"]
+            session = session_view(connection.execute(session_select().where(
+                repair_sessions.c.id == row["session_id"])).mappings().one())
+            target = session["target"]
             if authorization.get("test_profile") != issue2364.PROFILE or not issue2364.matches_target(
                     target["repository_id"], target["repository"], target["issue_number"],
                     target["issue_url"], target["base_commit_sha"]):
@@ -55,6 +57,18 @@ class WorkerStore(IntakeStore):
                 raise ValueError("Execution did not match the authorized CI run")
             report = {**target, "session_id": str(row["session_id"]), "job_id": str(lease.job_id),
                       "generation": lease.generation, "verdict": verdict, "reason": reason, "execution": execution}
+            if authorization.get("static_analysis") is True:
+                criteria = (repository_analyses.c.job_id == lease.job_id,
+                            repository_analyses.c.generation == lease.generation,
+                            repository_analyses.c.session_id == row["session_id"],
+                            repository_analyses.c.base_commit_sha == target["base_commit_sha"])
+                analysis = connection.execute(select(repository_analyses).where(*criteria)).mappings().one_or_none()
+                if analysis is not None:
+                    localization = build_report(analysis, report, session["issue_title"], issue_description,
+                                                issue2364.SOURCE_BLOB)
+                    connection.execute(repository_analyses.update().where(*criteria).values(
+                        result={**(analysis["result"] or {}), "defect_localization": localization},
+                        updated_at=current))
             connection.execute(reproduction_reports.insert().values(
                 job_id=lease.job_id, generation=lease.generation, session_id=row["session_id"],
                 verdict=verdict, report=report, created_at=current))

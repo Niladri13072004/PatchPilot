@@ -1,6 +1,7 @@
 """Bounded offline Tree-sitter analysis of a confined repository snapshot."""
 from pathlib import Path, PurePosixPath
 from dataclasses import dataclass, asdict
+from hashlib import sha256
 import json
 import os
 import posixpath
@@ -22,6 +23,50 @@ SYMBOLS = {
     'interface_declaration': 'interface', 'type_alias_declaration': 'type_alias',
     'enum_declaration': 'enum', 'variable_declarator': 'variable',
 }
+MAX_FLOW_FACTS = 4096
+
+
+def _statement_facts(body, source):
+    """Collect simple, ordered facts from a function's own statement block."""
+    if body is None or body.type != 'statement_block':
+        return
+    for statement in body.named_children:
+        line = statement.start_point.row + 1
+        if statement.type == 'if_statement' and statement.child_by_field_name('alternative') is None:
+            condition = statement.child_by_field_name('condition')
+            consequence = statement.child_by_field_name('consequence')
+            if consequence.type == 'statement_block' and consequence.named_child_count == 1:
+                consequence = consequence.named_child(0)
+            if consequence.type != 'return_statement' or consequence.named_child_count != 1:
+                continue
+            value = consequence.named_child(0)
+            if value.type not in {'true', 'false'}:
+                continue
+            expression = condition.named_child(0)
+            negated = expression is not None and expression.type == 'unary_expression' and expression.child(0).type == '!'
+            if negated:
+                expression = expression.child_by_field_name('argument')
+            function = (expression.child_by_field_name('function')
+                        if expression is not None and expression.type == 'call_expression' else None)
+            callee = (source[function.start_byte:function.end_byte].decode('utf-8')
+                      if function is not None and function.type == 'identifier' and
+                      function.end_byte - function.start_byte <= 128 else None)
+            excerpt = source[condition.start_byte:min(condition.end_byte, condition.start_byte + 192)]
+            yield {'kind': 'early_return', 'line': line, 'value': value.type == 'true',
+                   'condition': excerpt.decode('utf-8', 'ignore'), 'callee': callee, 'negated': negated}
+        elif statement.type == 'expression_statement' and statement.named_child_count == 1:
+            expression = statement.named_child(0)
+            if expression.type != 'call_expression':
+                continue
+            function = expression.child_by_field_name('function')
+            if function is None or function.type != 'member_expression':
+                continue
+            receiver = function.child_by_field_name('object')
+            member = function.child_by_field_name('property')
+            if (receiver is not None and receiver.type == 'identifier' and member is not None
+                    and member.type == 'property_identifier' and function.end_byte - function.start_byte <= 128):
+                yield {'kind': 'member_call', 'line': line, 'receiver': receiver.text.decode('utf-8'),
+                       'member': member.text.decode('utf-8')}
 
 
 def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_imports=10000):
@@ -40,6 +85,9 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
     symbols, imports, exports, diagnostics = [], [], [], []
     stack = [(tree.root_node, None, False)]
     visited = 0
+    flow_count = 0
+    flow_truncated = False
+    has_error = tree.root_node.has_error
     while stack:
         node, parent, exported = stack.pop()
         visited += 1
@@ -64,6 +112,14 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                                 'end_line': node.end_point.row + 1, 'end_column': node.end_point.column + 1,
                                 'exported': exported, 'parent': parent,
                                 'signature': source[node.start_byte:end].decode('utf-8', 'ignore').strip()})
+                if kind in {'function', 'method', 'arrow_function'} and not has_error:
+                    flow_body = value.child_by_field_name('body') if kind == 'arrow_function' else body
+                    for fact in _statement_facts(flow_body, source):
+                        if flow_count >= MAX_FLOW_FACTS:
+                            flow_truncated = True
+                            break
+                        symbols[-1].setdefault('flow', []).append(fact)
+                        flow_count += 1
                 if len(symbols) > max_symbols:
                     raise ValueError('AST symbol limit exceeded')
                 if node.type in {'class_declaration', 'function_declaration', 'method_definition'}:
@@ -122,8 +178,9 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
     for symbol in symbols:
         if symbol['parent'] is None and symbol['name'] in local_exports:
             symbol['exported'] = True
-    return {'path': path, 'parse_status': 'error' if tree.root_node.has_error else 'ok',
-            'symbols': symbols, 'imports': imports, 'exports': exports, 'diagnostics': diagnostics}
+    return {'path': path, 'parse_status': 'error' if has_error else 'ok',
+            'symbols': symbols, 'imports': imports, 'exports': exports, 'diagnostics': diagnostics,
+            'source_sha256': sha256(source).hexdigest(), 'flow_truncated': flow_truncated}
 
 
 @dataclass(frozen=True)
