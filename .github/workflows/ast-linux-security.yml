@@ -26,7 +26,9 @@ jobs:
           POSTGRES_PASSWORD: disposable-ci-only
           POSTGRES_DB: ast_ci
         ports: ['5432/tcp']
-        options: --health-cmd 'pg_isready -U patchpilot_ci -d ast_ci' --health-interval 5s --health-timeout 4s --health-retries 12
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U patchpilot_ci -d ast_ci"
+          --health-interval 5s --health-timeout 4s --health-retries 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
