@@ -1,0 +1,71 @@
+name: AST Linux security validation
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/ast-v1]
+  pull_request:
+    paths:
+      - 'patchpilot/ast_engine.py'
+      - 'patchpilot/repository_inventory.py'
+      - 'patchpilot/secure_workspace.py'
+      - 'tests/test_ast_engine.py'
+      - 'tests/test_secure_workspace.py'
+      - '.github/workflows/ast-linux-security.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: patchpilot_ci
+          POSTGRES_PASSWORD: disposable-ci-only
+          POSTGRES_DB: ast_ci
+        ports: ['5432/tcp']
+        options: --health-cmd 'pg_isready -U patchpilot_ci -d ast_ci' --health-interval 5s --health-timeout 4s --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned requirements
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check -r requirements-api.txt
+      - name: Record environment and run filesystem and AST tests
+        run: |
+          set -eu
+          uname -a
+          cat /etc/os-release
+          .venv/bin/python --version
+          df -T . /tmp
+          PYTHONPATH=tests .venv/bin/python -B -m unittest test_secure_workspace test_ast_engine test_repository_inventory -v
+      - name: Test session lifecycle on SQLite
+        run: PYTHONPATH=tests .venv/bin/python -B -m unittest test_analysis_store test_issue_2364_ci -v
+      - name: Migrate disposable PostgreSQL and test session lifecycle
+        env:
+          PATCHPILOT_TEST_DATABASE_URL: postgresql+psycopg://patchpilot_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/ast_ci
+        run: |
+          set -eu
+          DATABASE_URL="$PATCHPILOT_TEST_DATABASE_URL" .venv/bin/python -B -m alembic upgrade head
+          PYTHONPATH=tests .venv/bin/python -B -m unittest test_analysis_store test_issue_2364_ci test_repair_intake test_worker_lifecycle -v
+      - name: Analyze exact Issue 2364 source under a real session lease
+        if: github.event_name != 'pull_request'
+        env:
+          DATABASE_URL: postgresql+psycopg://patchpilot_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/ast_ci
+          PATCHPILOT_2364_CI_RUN_ID: '46906548141'
+          PATCHPILOT_2364_CONTROLLER_SHA: 09c3ac5237db30d269d3a67b0a0a705efee98406
+          PATCHPILOT_2364_STATIC_ANALYSIS: '1'
+          PATCHPILOT_ACTIONS_READ_TOKEN: ${{ github.token }}
+        run: PYTHONPATH=. .venv/bin/python -B scripts/accept_ast_2364.py
+      - name: Retain the session-scoped AST report
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: ast-v1-issue-2364
+          path: ast-acceptance.json
+          retention-days: 7
+          if-no-files-found: warn

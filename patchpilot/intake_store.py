@@ -1,5 +1,6 @@
 """Durable preflight previews and atomic repair authorization."""
 
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -74,6 +75,14 @@ class IntakeStore:
     def __init__(self, engine: Engine):
         self.engine = engine
 
+    @contextmanager
+    def _write(self):
+        with self.engine.begin() as connection:
+            if connection.dialect.name == "sqlite":
+                # SQLite has no row-level SELECT FOR UPDATE. Serialize writers before reading.
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+            yield connection
+
     def save_preflight(self, data: dict) -> datetime:
         with self.engine.begin() as connection:
             current = now(connection)
@@ -112,7 +121,7 @@ class IntakeStore:
         self, principal: str, preview: RowMapping, key: str, request_hash: str,
         sandbox_policy: dict, provider_disclosure: dict, *, retry_of: UUID | None = None,
     ) -> dict:
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             if connection.dialect.name == "postgresql":
                 # Serializes admission and quota checks for the single local operator.
                 # No GitHub or model requests run while this transaction holds the lock.

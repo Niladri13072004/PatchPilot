@@ -75,3 +75,28 @@ workspaces = Table(
     Column("created_at", DateTime(timezone=True), nullable=False),
     ForeignKeyConstraint(["job_id", "generation"], [leases.c.job_id, leases.c.generation]),
 )
+
+repository_analyses = Table(
+    "repository_analyses", metadata,
+    Column("job_id", Uuid, primary_key=True),
+    Column("generation", Integer, primary_key=True),
+    Column("session_id", ForeignKey(repair_sessions.c.id), nullable=False),
+    Column("workspace_attempt_id", ForeignKey(workspaces.c.attempt_id), nullable=False),
+    Column("base_commit_sha", String(40), nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("result", json_data),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["job_id", "generation"], [leases.c.job_id, leases.c.generation]),
+)
+
+reproduction_reports = Table(
+    "reproduction_reports", metadata,
+    Column("job_id", Uuid, primary_key=True),
+    Column("generation", Integer, primary_key=True),
+    Column("session_id", ForeignKey(repair_sessions.c.id), nullable=False),
+    Column("verdict", String(20), nullable=False),
+    Column("report", json_data, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["job_id", "generation"], [leases.c.job_id, leases.c.generation]),
+)

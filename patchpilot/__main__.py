@@ -16,6 +16,8 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("doctor", help="Check local fixture, provider configuration and Docker")
     commands.add_parser("fixture-bundle", help="Export the pinned fixture as a local Git bundle")
+    analysis = commands.add_parser("analyze-repository", help="Analyze a local snapshot with Linux filesystem confinement")
+    analysis.add_argument("root", type=Path, help="Absolute path to an authorized repository snapshot")
     start = commands.add_parser("repair", help="Run the approved carton-count fixture")
     start.add_argument(
         "--authorize-openrouter", action="store_true",
@@ -24,6 +26,12 @@ def main() -> int:
     args = parser.parse_args()
     state = Path(__file__).resolve().parents[1] / ".patchpilot"
     try:
+        if args.command == "analyze-repository":
+            import json
+            from .ast_engine import analyze_repository
+            result = analyze_repository(args.root)
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+            return 0 if result['status'] == 'ok' else 1
         if args.command == "fixture-bundle":
             bundle = state / "fixtures" / f"cartons-{BASE_COMMIT}.bundle"
             revision = load_revision(bundle_path=bundle)

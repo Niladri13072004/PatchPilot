@@ -75,6 +75,42 @@ def clean_title(title: str) -> str:
 
 
 class GitHubClient:
+    def issue_details(self, url: str, target_ref: str | None = None) -> dict:
+        """Fetch bounded public issue text; this does not authorize execution."""
+        issue = self.resolve(url, target_ref)
+        path = f"/repos/{issue.repository}/issues/{issue.issue_number}"
+        raw = self._read_json(path, "GITHUB_ISSUE_UNAVAILABLE")
+        if (raw.get('number') != issue.issue_number or raw.get('repository_url') != API_ORIGIN + f'/repos/{issue.repository}'
+                or 'pull_request' in raw):
+            raise GitHubError(502, 'GITHUB_RESPONSE_INVALID', 'GitHub returned an inconsistent issue')
+        body = raw.get('body') or ''
+        if not isinstance(body, str) or len(body.encode('utf-8')) > 128 * 1024:
+            raise GitHubError(502, 'GITHUB_RESPONSE_TOO_LARGE', 'Issue body exceeds the intake limit')
+        count = raw.get('comments', 0)
+        if type(count) is not int or count < 0 or count > 100:
+            raise GitHubError(422, 'GITHUB_COMMENTS_LIMIT', 'Issue comments exceed the intake limit')
+        try:
+            comments = json.loads(self._read(path + '/comments?per_page=100', METADATA_MEDIA_TYPE,
+                                             'GITHUB_ISSUE_UNAVAILABLE', limit=512 * 1024))
+        except (ValueError, RecursionError):
+            raise GitHubError(502, 'GITHUB_RESPONSE_INVALID', 'GitHub returned invalid comments') from None
+        if not isinstance(comments, list) or len(comments) != count:
+            raise GitHubError(409, 'GITHUB_COMMENTS_CHANGED', 'Issue comments changed or were incomplete; retry')
+        texts = []
+        for comment in comments:
+            if not isinstance(comment, dict) or not isinstance(comment.get('body'), str):
+                raise GitHubError(502, 'GITHUB_RESPONSE_INVALID', 'GitHub returned invalid comment content')
+            texts.append(SECRET_PATTERN.sub('[redacted]', comment['body']))
+        labels = raw.get('labels', [])
+        if not isinstance(labels, list) or any(not isinstance(item, dict) or not isinstance(item.get('name'), str) for item in labels):
+            raise GitHubError(502, 'GITHUB_RESPONSE_INVALID', 'GitHub returned invalid labels')
+        names = sorted({item['name'][:100] for item in labels})
+        lowered = {name.casefold() for name in names}
+        classification = ('duplicate' if 'duplicate' in lowered or raw.get('state_reason') == 'duplicate' else
+                          'bug' if 'bug' in lowered else 'feature_request' if lowered & {'enhancement', 'feature', 'feature request'} else 'unsupported')
+        return {'issue': issue, 'body': SECRET_PATTERN.sub('[redacted]', body), 'comments': texts,
+                'labels': names, 'classification': classification}
+
     def resolve_repository(self, url: str, target_ref: str | None = None) -> PublicRepository:
         match = REPOSITORY_URL.fullmatch(url.strip())
         if not match or match[1].split("/")[1] in {".", ".."}:
