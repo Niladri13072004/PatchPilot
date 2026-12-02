@@ -57,6 +57,24 @@ def workspace_lock(root: Path, session_id: UUID, attempt_id: UUID):
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def read_pinned_source(repository, name, limit, *, lease_check):
+    """Read bounded GitHub source bytes as data at an immutable revision."""
+    relative = PurePosixPath(name)
+    if (relative.is_absolute() or not relative.parts or '..' in relative.parts or '\\' in name or ':' in name
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository.repository)
+            or not re.fullmatch(r"[0-9a-f]{40}", repository.base_commit_sha)):
+        raise WorkspaceError('Invalid pinned source target')
+    lease_check()
+    url = f'https://raw.githubusercontent.com/{repository.repository}/{repository.base_commit_sha}/{quote(name)}'
+    request = Request(url, headers={"User-Agent": "PatchPilot-Studio"})
+    with build_opener(RejectRedirect()).open(request, timeout=12) as response:
+        source = response.read(limit + 1)
+    if not source or len(source) > limit:
+        raise WorkspaceError("Pinned source size is outside the permitted range")
+    lease_check()
+    return source
+
+
 class WorkspaceManager:
     """Use a dedicated storage root. Callers must retain the job lease during use."""
 
@@ -88,17 +106,8 @@ class WorkspaceManager:
     def _prepare_pinned_file(self, session_id, attempt_id, repository, *, name, blob_sha, lease_check):
         """Materialize one trusted policy-selected blob without a full repository checkout."""
         relative = PurePosixPath(name)
-        if relative.is_absolute() or not relative.parts or '..' in relative.parts or '\\' in name or ':' in name:
-            raise WorkspaceError('Invalid pinned source path')
         limit = min(self.max_bytes, 2 * 1024 * 1024)
-        lease_check()
-        url = f'https://raw.githubusercontent.com/{repository.repository}/{repository.base_commit_sha}/{quote(name)}'
-        request = Request(url, headers={"User-Agent": "PatchPilot-Studio"})
-        with build_opener(RejectRedirect()).open(request, timeout=12) as response:
-            source = response.read(limit + 1)
-        if not source or len(source) > limit:
-            raise WorkspaceError("Pinned source size is outside the permitted range")
-        lease_check()
+        source = read_pinned_source(repository, name, limit, lease_check=lease_check)
         oid = hashlib.sha1(f'blob {len(source)}\0'.encode() + source, usedforsecurity=False).hexdigest()
         if oid != blob_sha:
             raise WorkspaceError('Pinned Git blob does not match')

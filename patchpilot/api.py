@@ -24,6 +24,8 @@ from .fixture_git import BASE_COMMIT
 from .github import SHA_PATTERN, GitHubClient, GitHubError, PublicIssue
 from .intake_store import PREVIEW_TTL, IntakeError, IntakeStore, database_engine
 from .openrouter import DEFAULT_MODEL, setting
+from . import proposal
+from .proposal_store import ProposalStore
 from .repair_target import repair_target
 from . import reproduction as issue2364
 from .sandbox import IMAGE_PATTERN
@@ -125,6 +127,13 @@ class ReproductionRequest(BaseModel):
     authorize_execution: StrictBool
     authorize_static_analysis: StrictBool = False
     retry_of: UUID | None = None
+
+
+class ProposalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    authorize_provider: StrictBool
+    policy_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    previous_version: int | None = Field(default=None, strict=True, ge=1, le=proposal.MAX_VERSIONS)
 
 
 class JudgeCode(BaseModel):
@@ -384,6 +393,44 @@ def create_app(
             })
 
     if worker_store is not None:
+        proposal_store = ProposalStore(worker_store)
+
+        @app.get("/api/v1/patch-proposal-policy")
+        def patch_proposal_policy(request: Request, response: Response):
+            principal(request)
+            response.headers["Cache-Control"] = "no-store"
+            if current_policy.mode != "LOCAL_SELF_HOSTED" or os.environ.get("PATCHPILOT_2364_PATCH_PROPOSALS") != "1":
+                raise IntakeError(404, "PROPOSALS_DISABLED", "Patch proposals are disabled")
+            return proposal.disclosure()
+
+        @app.post("/api/v1/repairs/{session_id}/proposals", status_code=202)
+        def queue_proposal(session_id: UUID, payload: ProposalRequest, request: Request, response: Response,
+                           target_id: ExpectedTarget = None):
+            policy = patch_proposal_policy(request, response)
+            if not payload.authorize_provider or policy["policy_id"] != payload.policy_id:
+                raise IntakeError(422, "PROVIDER_CONSENT_REQUIRED", "Confirm the current proposal provider disclosure")
+            return proposal_store.queue(principal(request), session_id, target_id, policy, payload.previous_version)
+
+        @app.get("/api/v1/repairs/{session_id}/proposals")
+        def list_proposals(session_id: UUID, request: Request, response: Response, target_id: ExpectedTarget = None):
+            response.headers["Cache-Control"] = "no-store"
+            return {"proposals": proposal_store.list(principal(request), session_id, target_id)}
+
+        @app.post("/api/v1/repairs/{session_id}/proposals/{version}/reject")
+        def reject_proposal(session_id: UUID, version: int, request: Request, response: Response,
+                            target_id: ExpectedTarget = None):
+            response.headers["Cache-Control"] = "no-store"
+            return proposal_store.reject(principal(request), session_id, target_id, version)
+
+        @app.get("/api/v1/repairs/{session_id}/proposals/{version}/diff")
+        def download_proposal(session_id: UUID, version: int, request: Request, target_id: ExpectedTarget = None):
+            diff, digest = proposal_store.download(principal(request), session_id, target_id, version)
+            return Response(diff, media_type="text/plain", headers={
+                "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": 'attachment; filename="proposed.patch"',
+                "X-PatchPilot-Diff-SHA256": digest, "X-PatchPilot-Verification-Status": "UNVERIFIED",
+            })
+
         @app.post("/api/v1/reproductions/issue-2364", status_code=202)
         def authorize_reproduction(
             payload: ReproductionRequest, request: Request, response: Response,

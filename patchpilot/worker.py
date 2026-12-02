@@ -262,14 +262,21 @@ def serve_reproduction():
     logging.basicConfig(level=logging.INFO)
     engine = database_engine(os.environ["DATABASE_URL"])
     store = WorkerStore(engine)
+    from .proposal_store import ProposalStore
+    proposal_store = ProposalStore(store)
     worker_id = uuid4()
-    with engine.connect() as owner, ThreadPoolExecutor(max_workers=1) as executor:
+    with (engine.connect() as owner, ThreadPoolExecutor(max_workers=1) as executor,
+          ThreadPoolExecutor(max_workers=1) as proposal_executor):
         if not owner.scalar(select(func.pg_try_advisory_lock(REPRODUCTION_LOCK))):
             raise RuntimeError("A reproduction worker already owns this queue")
         next_purge = 0
+        active_proposal = None
         while True:
             owner.execute(select(1))
             owner.commit()
+            if active_proposal is not None and active_proposal.done():
+                active_proposal.result()
+                active_proposal = None
             store.expire_leases(reproduction_only=True)
             for job_id, generation in store.cleanup_targets(reproduction_only=True):
                 try:
@@ -283,6 +290,8 @@ def serve_reproduction():
                 next_purge = monotonic() + 60
             claimed = store.claim(worker_id, reproduction_only=True)
             if claimed is None:
+                if active_proposal is None and os.environ.get("PATCHPILOT_2364_PATCH_PROPOSALS") == "1":
+                    active_proposal = proposal_executor.submit(proposal_store.run_once)
                 sleep(1)
                 continue
             lease, authorization = claimed

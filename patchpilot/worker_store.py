@@ -15,7 +15,7 @@ from .manifest import manifest
 from .repair import Attempt, validate_evaluation
 from .repair_target import targets
 from . import reproduction as issue2364
-from .worker_schema import artifacts, attempts, evaluations, leases, outcomes, retries, workspaces, repository_analyses, reproduction_reports
+from .worker_schema import artifacts, attempts, evaluations, leases, outcomes, proposals, retries, workspaces, repository_analyses, reproduction_reports
 
 
 LEASE_TTL = timedelta(seconds=45)
@@ -592,6 +592,9 @@ class WorkerStore(IntakeStore):
                 connection.execute(attempts.update().where(
                     attempts.c.created_at <= current - ARTIFACT_TTL, attempts.c.candidate.is_not(None),
                 ).values(candidate=None))
+            if reproduction_only is not False:
+                connection.execute(proposals.update().where(proposals.c.artifact_expires_at <= current,
+                    proposals.c.diff.is_not(None)).values(diff=None))
             expired = connection.execute(
                 select(worker_jobs.c.id, worker_jobs.c.session_id, repair_sessions.c.authorization_id)
                 .join(outcomes, outcomes.c.job_id == worker_jobs.c.id)
@@ -609,6 +612,7 @@ class WorkerStore(IntakeStore):
             connection.execute(artifacts.delete().where(artifacts.c.attempt_id.in_(attempt_ids)))
             connection.execute(evaluations.delete().where(evaluations.c.job_id.in_(job_ids)))
             connection.execute(attempts.delete().where(attempts.c.job_id.in_(job_ids)))
+            connection.execute(proposals.delete().where(proposals.c.job_id.in_(job_ids)))
             connection.execute(repository_analyses.delete().where(repository_analyses.c.job_id.in_(job_ids)))
             connection.execute(reproduction_reports.delete().where(reproduction_reports.c.job_id.in_(job_ids)))
             connection.execute(workspaces.delete().where(workspaces.c.job_id.in_(job_ids)))
