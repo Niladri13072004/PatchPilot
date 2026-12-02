@@ -1,0 +1,68 @@
+name: Issue 2364 isolated reproduction
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/issue-2364]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out PatchPilot harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: controller
+      - name: Check out exact public target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: totec448-spec/chat-on-steroids
+          ref: 7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec
+          persist-credentials: false
+          path: target
+      - name: Verify target and run isolated harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          test "$(git -C target rev-parse HEAD)" = 7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec
+          test -f target/extension/content.js && test ! -L target/extension/content.js
+          test "$(git -C target hash-object extension/content.js)" = 2e39222638dedaa144c40c9c0badef7ec780dee5
+          export SOURCE_SHA256=$(sha256sum target/extension/content.js | cut -d' ' -f1)
+          export HARNESS_SHA256=$(sha256sum controller/scripts/reproduce_issue_2364.cjs | cut -d' ' -f1)
+          timeout 90s docker pull --platform linux/amd64 node:22-bookworm-slim
+          export NODE_IMAGE=$(docker image inspect --format '{{.Id}}' node:22-bookworm-slim)
+          name="issue2364-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'timeout 10s docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          set +e
+          (ulimit -f 32; timeout -k 2s 30s docker run --name "$name" --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 --memory 128m --memory-swap 128m --pids-limit 32 --cpus 0.5 --log-driver none --tmpfs /tmp:rw,nosuid,nodev,noexec,size=8m -v "$PWD/target/extension/content.js:/content.js:ro" -v "$PWD/controller/scripts/reproduce_issue_2364.cjs:/harness.cjs:ro" "$NODE_IMAGE" node /harness.cjs) > evidence/stdout.log 2> evidence/stderr.log
+          export HARNESS_EXIT=$?
+          set -e
+          python3 - <<'PY'
+          import json, os, platform
+          from pathlib import Path
+          env = os.environ
+          report = {
+              'repository': 'totec448-spec/chat-on-steroids', 'issue_number': 2364,
+              'base_commit_sha': '7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec',
+              'source_blob_sha': '2e39222638dedaa144c40c9c0badef7ec780dee5',
+              'source_sha256': env['SOURCE_SHA256'], 'harness_sha256': env['HARNESS_SHA256'],
+              'controller_sha': env['GITHUB_SHA'], 'run_id': int(env['GITHUB_RUN_ID']),
+              'run_attempt': int(env['GITHUB_RUN_ATTEMPT']), 'exit_code': int(env['HARNESS_EXIT']),
+              'environment': {'os': platform.system(), 'kernel': platform.release(),
+                              'architecture': platform.machine(), 'image_id': env['NODE_IMAGE']},
+              'stdout': Path('evidence/stdout.log').read_text(errors='replace'),
+              'stderr': Path('evidence/stderr.log').read_text(errors='replace'),
+          }
+          Path('evidence/report.json').write_text(json.dumps(report), encoding='utf-8')
+          PY
+      - name: Upload evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: issue-2364-evidence-${{ github.run_attempt }}
+          path: evidence/report.json
+          if-no-files-found: warn
+          retention-days: 7
