@@ -228,6 +228,7 @@ class ReproductionLifecycleTests(unittest.TestCase):
             self.store.analysis_for_localization(lease, {**workspace, 'base_commit_sha': 'f' * 40})
         self.store.finish_reproduction(lease, 'BLOCKED', 'CI_ARTIFACT_MISSING', None)
         snapshot = self.client.get(f'/api/v1/repairs/{session}').json()
+        self.assertEqual(snapshot['analysis'], self.client.get(path).json()['analysis'])
         self.assertEqual(snapshot['analysis']['result']['localization'], [{'symbol': 'retry'}])
         self.assertEqual(self.client.get(path + '?target_id=' + '0' * 64).status_code, 404)
         with self.engine.connect() as connection:

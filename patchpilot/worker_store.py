@@ -201,7 +201,10 @@ class WorkerStore(IntakeStore):
                     repository_analyses.c.generation == worker_jobs.c.generation)).mappings().one_or_none()
             if record and record['base_commit_sha'] != snapshot['base_commit_sha']:
                 raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'AST analysis did not match this session')
-            return dict(record) if record else None
+        if record is None:
+            return None
+        return {**record, 'created_at': utc(record['created_at']).isoformat(),
+                'updated_at': utc(record['updated_at']).isoformat()}
 
     def workspace_target(self, lease):
         with self._write() as connection:

@@ -57,7 +57,10 @@ def main():
             localized = {item['symbol'] for item in result['localization']}
             assert 'appAllowsHistoryRetry' in localized, result['localization']
             snapshot = client.get(f'/api/v1/repairs/{session_id}').json()
-            assert snapshot['analysis'] == analysis
+            assert snapshot['analysis'] == analysis, sorted(
+                field for field in analysis if snapshot['analysis'].get(field) != analysis[field])
+            assert snapshot['reproduction']['verdict'] == 'REPRODUCED', snapshot['reproduction']['reason']
+            assert snapshot['reproduction']['execution']['source_sha256'] == result['scope']['source_sha256']
             assert client.get(f'/api/v1/repairs/{session_id}/analysis?target_id=' + '0'*64).status_code == 404
             print(json.dumps({'session_id': str(session_id), 'generation': lease.generation,
                               'status': analysis['status'], 'symbol_count': len(file['symbols']),
