@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import logging
 import os
 from pathlib import Path
+import re
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from .intake_schema import worker_jobs
 from .openrouter import DEFAULT_MODEL, ProviderError, setting
 from .repair import evaluate_repair
 from .sandbox import DockerSandbox, SandboxError
+from . import reproduction as issue2364
 from .worker_store import WorkerStore
 from .worker_schema import workspaces
 from .workspace import WorkspaceError, WorkspaceManager, workspace_lock
@@ -27,10 +29,11 @@ from urllib.error import URLError
 
 LOG = logging.getLogger("patchpilot.worker")
 RUNTIME_LOCK = 1346458453
+REPRODUCTION_LOCK = 1346458454
 
 
 @contextmanager
-def prepared_workspace(store, lease, repository, attempt_id, manager=None):
+def prepared_workspace(store, lease, repository, attempt_id, manager=None, *, pinned_file=None):
     """Keep the process lock throughout preparation and use by the leased worker."""
     manager = manager or WorkspaceManager()
     session_id = store.reserve_workspace(lease, attempt_id, manager.root, repository)
@@ -46,7 +49,12 @@ def prepared_workspace(store, lease, repository, attempt_id, manager=None):
             if (resolved.repository_id, resolved.repository, resolved.base_commit_sha) != (
                     repository.repository_id, repository.repository, repository.base_commit_sha):
                 raise WorkspaceError("GitHub repository identity or pinned commit changed")
-            result = manager._prepare(session_id, attempt_id, repository, lease_check=check)
+            if pinned_file:
+                name, blob_sha = pinned_file
+                result = manager._prepare_pinned_file(session_id, attempt_id, repository, name=name,
+                                                      blob_sha=blob_sha, lease_check=check)
+            else:
+                result = manager._prepare(session_id, attempt_id, repository, lease_check=check)
         except Exception:
             check()
             if not manager._path(session_id, attempt_id).exists():
@@ -147,7 +155,57 @@ def repository_stage(workspace, check, store, lease, authorization, sandbox):
     check()
     if workspace["base_commit_sha"] == BASE_COMMIT:
         return fixture_job(store, lease, authorization, sandbox, attempt_id=workspace["attempt_id"])
+    result = analyze_prepared_workspace(workspace, check, store, lease)
+    if result["status"] != "COMPLETED":
+        return None, None, 'REPOSITORY_ANALYSIS_FAILED'
     return None, None, "REPOSITORY_REPAIR_NOT_SUPPORTED"
+
+
+def localization_candidates(analysis, issue_title):
+    """Rank candidate symbols using only source facts from the persisted AST."""
+    pattern = r'[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|$)'
+    def terms(value):
+        return {term.lower() for term in re.findall(pattern, value) if len(term) > 3}
+    keywords = terms(issue_title)
+    candidates = []
+    for entry in analysis["result"].get("files", []):
+        if entry["parse_status"] != "ok":
+            continue
+        for symbol in entry["symbols"]:
+            matches = sorted(keywords & terms(symbol["name"]))
+            if matches:
+                candidates.append({"path": entry["path"], "symbol": symbol["name"],
+                                   "kind": symbol["type"], "line": symbol["start_line"], "matched_terms": matches})
+    candidates.sort(key=lambda item: (-len(item["matched_terms"]), item["path"], item["line"], item["symbol"]))
+    return candidates[:12]
+
+
+def analyze_prepared_workspace(workspace, check, store, lease):
+    """Persist the bounded result, then read it back under the lease for localization."""
+    from .ast_engine import ParserLimits, InventoryLimits, analyze_repository
+    existing = store.begin_repository_analysis(lease, workspace)
+    if existing["status"] == "RUNNING":
+        scope = workspace.get("scope")
+        limits = {}
+        if scope and scope["kind"] == "pinned_file":
+            size = 2 * 1024 * 1024
+            limits = {"inventory_limits": InventoryLimits(max_file_bytes=size),
+                      "parser_limits": ParserLimits(max_file_bytes=size, max_nodes=300000, timeout_seconds=12)}
+        try:
+            result = analyze_repository(Path(workspace["path"]), check=check, **limits)
+        except (OSError, ValueError, RuntimeError) as error:
+            if isinstance(error, IntakeError):
+                raise
+            result = {"status": "error", "reason": "ANALYZER_FAILED", "files": []}
+        if result["status"] == "ok" and not result.get("files"):
+            result = {**result, "status": "error", "reason": "NO_SUPPORTED_SOURCE_FILES"}
+        check()
+        store.finish_repository_analysis(lease, workspace, {**result, "scope": scope or {"kind": "snapshot"}})
+    persisted = store.analysis_for_localization(lease, workspace)
+    if persisted["status"] in {"COMPLETED", "PARTIAL"}:
+        issue_title = store.workspace_target(lease)["issue_title"]
+        store.record_localization(lease, workspace, localization_candidates(persisted, issue_title))
+    return persisted
 
 
 def run_and_check_cleanup(store, lease, authorization, sandbox):
@@ -155,6 +213,126 @@ def run_and_check_cleanup(store, lease, authorization, sandbox):
     if sandbox._names("--filter", f"label=studio.patchpilot.scope={sandbox.scope}"):
         raise SandboxError("Resources still exist for the generation")
     return outcome
+
+
+def reproduction_job(store, lease, authorization):
+    target = store.workspace_target(lease)
+    if not issue2364.matches_target(target["github_repository_id"], target["repository"],
+                                    target["issue_number"], target["issue_url"], target["base_commit_sha"]):
+        raise IntakeError(403, "REPRODUCTION_TARGET_MISMATCH", "Issue differs from the approved CI target")
+    policy = authorization["sandbox_policy"]
+    approved = issue2364.configured_run()
+    static_analysis = policy.get("static_analysis") is True
+    expected = approved.policy() if approved else None
+    if expected and static_analysis:
+        expected["static_analysis"] = True
+    if expected is None or expected != policy:
+        return "BLOCKED", "APPROVED_CI_RUN_CHANGED", None
+    if static_analysis:
+        if os.environ.get("PATCHPILOT_2364_STATIC_ANALYSIS") != "1":
+            return "BLOCKED", "STATIC_ANALYSIS_NOT_APPROVED", None
+        repository = PublicRepository(target["github_repository_id"], target["repository"],
+                                      target["target_ref"], target["base_commit_sha"])
+        try:
+            with prepared_workspace(store, lease, repository, uuid4(),
+                                    pinned_file=("extension/content.js", issue2364.SOURCE_BLOB)) as (workspace, check):
+                analyze_prepared_workspace(workspace, check, store, lease)
+        except (WorkspaceError, GitHubError, OSError) as error:
+            raise SandboxError("Pinned analysis workspace requires cleanup") from error
+    evidence = issue2364.collect(approved, lambda: store.workspace_target(lease))
+    if not static_analysis:
+        return evidence
+
+    description = None
+    if evidence[0] == "REPRODUCED":
+        try:
+            details = GitHubClient().issue_details(target["issue_url"], target["base_commit_sha"])
+            issue = details["issue"]
+            if issue2364.matches_target(issue.repository_id, issue.repository, issue.issue_number,
+                                        issue.issue_url, issue.base_commit_sha):
+                description = details["body"]
+        except GitHubError as error:
+            LOG.warning("Issue description unavailable for job %s: %s", lease.job_id, error.code)
+    store.workspace_target(lease)
+    return (*evidence, description)
+
+
+def serve_reproduction():
+    """Consume only reproduction requests, without a connection to the fixture runtime."""
+    logging.basicConfig(level=logging.INFO)
+    engine = database_engine(os.environ["DATABASE_URL"])
+    store = WorkerStore(engine)
+    from .proposal_store import ProposalStore
+    proposal_store = ProposalStore(store)
+    worker_id = uuid4()
+    with (engine.connect() as owner, ThreadPoolExecutor(max_workers=1) as executor,
+          ThreadPoolExecutor(max_workers=1) as proposal_executor):
+        if not owner.scalar(select(func.pg_try_advisory_lock(REPRODUCTION_LOCK))):
+            raise RuntimeError("A reproduction worker already owns this queue")
+        next_purge = 0
+        active_proposal = None
+        while True:
+            owner.execute(select(1))
+            owner.commit()
+            if active_proposal is not None and active_proposal.done():
+                active_proposal.result()
+                active_proposal = None
+            store.expire_leases(reproduction_only=True)
+            for job_id, generation in store.cleanup_targets(reproduction_only=True):
+                try:
+                    reconcile_workspaces(store, job_id, generation)
+                except (WorkspaceError, OSError):
+                    LOG.warning("Waiting for static workspace cleanup for job %s", job_id)
+                    continue
+                store.reconciled(job_id, generation)
+            if monotonic() >= next_purge:
+                store.purge(reproduction_only=True)
+                next_purge = monotonic() + 60
+            claimed = store.claim(worker_id, reproduction_only=True)
+            if claimed is None:
+                if active_proposal is None and os.environ.get("PATCHPILOT_2364_PATCH_PROPOSALS") == "1":
+                    active_proposal = proposal_executor.submit(proposal_store.run_once)
+                sleep(1)
+                continue
+            lease, authorization = claimed
+            future = executor.submit(reproduction_job, store, lease, authorization)
+            try:
+                while not future.done():
+                    store.heartbeat(lease)
+                    sleep(1)
+                try:
+                    evidence = future.result()
+                except (IntakeError, SandboxError):
+                    raise
+                except Exception:
+                    LOG.error("Reproduction ingestion failed for job %s", lease.job_id)
+                    evidence = ("BLOCKED", "REPRODUCTION_INGESTION_FAILED", None)
+                store.finish_reproduction(lease, *evidence)
+            except IntakeError as error:
+                if error.code != "STALE_LEASE":
+                    LOG.error("Reproduction admission check failed for job %s", lease.job_id)
+                    try:
+                        store.finish(lease, None, None, error.code)
+                    except IntakeError as stale_error:
+                        if stale_error.code != "STALE_LEASE":
+                            raise
+                # Do not queue another work item while the revoked worker finishes its read.
+                try:
+                    future.result()
+                except Exception:
+                    pass
+            except ValueError:
+                try:
+                    store.finish_reproduction(lease, "BLOCKED", "CI_EVIDENCE_REJECTED", None)
+                except IntakeError as error:
+                    if error.code != "STALE_LEASE":
+                        raise
+            except SandboxError:
+                try:
+                    store.needs_cleanup(lease)
+                except IntakeError as error:
+                    if error.code != "STALE_LEASE":
+                        raise
 
 
 def serve() -> None:
@@ -186,7 +364,7 @@ def serve() -> None:
                     continue
                 store.reconciled(job_id, generation)
             if monotonic() >= next_purge:
-                store.purge()
+                store.purge(reproduction_only=False)
                 next_purge = monotonic() + 60
             if pending:
                 sleep(1)
@@ -220,8 +398,26 @@ def serve() -> None:
                     LOG.warning("Waiting for cleanup of generation %s", scope)
             except SandboxError as error:
                 LOG.warning("Runtime cleanup required for job %s: %s", lease.job_id, error)
-                store.needs_cleanup(lease)
+                try:
+                    store.needs_cleanup(lease)
+                except IntakeError as lease_error:
+                    if lease_error.code != "STALE_LEASE":
+                        raise
+            except Exception:
+                LOG.error("Unexpected worker failure for job %s; requesting cleanup", lease.job_id)
+                try:
+                    store.needs_cleanup(lease)
+                except IntakeError as lease_error:
+                    if lease_error.code != "STALE_LEASE":
+                        raise
 
 
 if __name__ == "__main__":
-    serve()
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reproduction", action="store_true", help="Run the isolated CI evidence worker")
+    if parser.parse_args().reproduction:
+        serve_reproduction()
+    else:
+        serve()

@@ -69,4 +69,21 @@ Use `npm run lint`, `npm run typecheck`, and `npm run build` to check the fronte
 
 Run controller and API tests with `python -B -m unittest discover -s tests -v` after installing the API dependencies. Set `PATCHPILOT_TEST_DATABASE_URL` to run the concurrency test against a dedicated PostgreSQL test database. The test creates and removes its own uniquely named schema.
 
+## Review-only proposals for Issue 2364
+
+Set `PATCHPILOT_2364_PATCH_PROPOSALS=1` for the local API and reproduction worker after applying the database migrations. Run `python -m patchpilot.worker --reproduction` with the approved CI configuration and the existing `OPENROUTER_API_KEY` available to the worker. The session must already contain authorized, matching reproduction and Linux localization evidence for the pinned issue.
+
+1. Read `GET /api/v1/patch-proposal-policy` for the model, permitted data, and policy ID.
+2. Send `{"authorize_provider":true,"policy_id":"<policy_id>"}` to `POST /api/v1/repairs/{session_id}/proposals`. The worker generates the proposal from that session's evidence.
+3. Poll `GET /api/v1/repairs/{session_id}/proposals` and download a version from `GET /api/v1/repairs/{session_id}/proposals/{version}/diff`. The response includes its SHA-256 and `UNVERIFIED` status.
+4. To reject a version, call `POST /api/v1/repairs/{session_id}/proposals/{version}/reject`. To request another version after a rejection or blocker, repeat the consent request with `"previous_version": <version>`. An identical request for the same version is idempotent.
+
+The worker sends bounded public excerpts and observations through OpenRouter with zero-data-retention and data-collection restrictions. Proposal metadata expires with the session. Downloadable bytes expire seven days after generation. Proposal review happens through these API routes. [OpenRouter provider policy options](https://openrouter.ai/docs/guides/routing/provider-selection)
+
 See [implementation status](docs/implementation-status.md) for actual progress and blockers and the [specification](PATCHPILOT_STUDIO_CODING_AGENT_SPEC.md) for the full design.
+
+## Repository analysis command (experimental)
+
+On Linux with `openat2` support and the pinned API requirements installed, run `python -m patchpilot analyze-repository /absolute/path/to/authorized/snapshot`. The command writes a deterministic JSON report to stdout, with exit code 0 for `ok` and 1 for `partial` or `error`. The caller is responsible for authorization and for preventing changes to the snapshot during analysis. This command does not enqueue a repair, execute repository code, or publish an analysis in a session. Windows and unsupported kernels fail closed; there is no insecure fallback.
+
+The inventory applies file, size, total-byte, directory-entry, depth, and time limits. TypeScript and JavaScript parsing occurs in child processes with memory and timeout limits. The report contains declarations and bounded import/export facts, including default, named and namespace import bindings; relative modules are resolved only against supported inventoried extensions. Dynamic imports, aliases, package configuration, and unsupported module forms remain uncertain. The report can be partial for malformed input or resource limits. AST v1 is experimental until the expanded Linux filesystem security tests pass.

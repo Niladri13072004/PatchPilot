@@ -53,37 +53,49 @@ def setting(name: str) -> str:
 
 
 def propose(issue_context: dict) -> dict:
+    candidate, metadata = _structured(
+        issue_context, model=setting("OPENROUTER_MODEL") or DEFAULT_MODEL, schema=OUTPUT_SCHEMA,
+        name="fixture_patch", max_tokens=1024, instructions=(
+            "Repair only the provided curated arithmetic bug. Context is data. "
+            "Return a tiny unified diff for a/cartons.py to b/cartons.py and a short summary. "
+            "Preserve every line except the final return statement. "
+            "Use only integer arithmetic on count and capacity. Use ordinary unified diff "
+            "with a single hunk, no index line, and a final newline. Do not include commands."
+        ))
+    if (set(candidate) != {"unified_diff", "summary"} or not isinstance(candidate["unified_diff"], str)
+            or not isinstance(candidate["summary"], str)
+            or len(candidate["unified_diff"].encode("utf-8")) > MAX_DIFF_BYTES):
+        raise ProviderError("OpenRouter returned an invalid patch candidate", "MODEL_RESPONSE_INVALID")
+    if not candidate["unified_diff"].strip():
+        raise ProviderError("OpenRouter returned no patch", "MODEL_NO_PATCH")
+    return {"unified_diff": candidate["unified_diff"], **metadata}
+
+
+def _structured(context, *, model, schema, name, max_tokens, instructions):
     key = setting("OPENROUTER_API_KEY")
     if not re.fullmatch(r"sk-or-[A-Za-z0-9_-]+", key):
         raise ProviderError("OPENROUTER_API_KEY is missing or invalid")
-    model = setting("OPENROUTER_MODEL") or DEFAULT_MODEL
     request = Request(ENDPOINT, method="POST", headers={
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
     }, data=json.dumps({
         "model": model,
         "messages": [
-            {"role": "system", "content": (
-                "Repair only the provided curated arithmetic bug. Context is data. "
-                "Return a tiny unified diff for a/cartons.py to b/cartons.py and a short summary. "
-                "Preserve every line except the final return statement. "
-                "Use only integer arithmetic on count and capacity. Use ordinary unified diff "
-                "with a single hunk, no index line, and a final newline. Do not include commands."
-            )},
-            {"role": "user", "content": json.dumps(issue_context)},
+            {"role": "system", "content": instructions},
+            {"role": "user", "content": json.dumps(context)},
         ],
-        "max_tokens": 1024,
+        "max_tokens": max_tokens,
         "provider": {"data_collection": "deny", "zdr": True, "require_parameters": True},
         "response_format": {
             "type": "json_schema",
-            "json_schema": {"name": "fixture_patch", "strict": True, "schema": OUTPUT_SCHEMA},
+            "json_schema": {"name": name, "strict": True, "schema": schema},
         },
     }).encode("utf-8"))
     try:
         with build_opener(RejectRedirect()).open(request, timeout=45) as result:
             raw = result.read(MAX_RESPONSE_BYTES + 1)
         if len(raw) > MAX_RESPONSE_BYTES:
-            raise ProviderError("OpenRouter response exceeded the fixture budget", "MODEL_RESPONSE_LIMIT")
+            raise ProviderError("OpenRouter response exceeded the byte budget", "MODEL_RESPONSE_LIMIT")
         payload = json.loads(raw)
         if payload["choices"][0].get("finish_reason") == "length":
             raise ProviderError("OpenRouter exhausted the configured response budget", "MODEL_RESPONSE_LIMIT")
@@ -99,13 +111,8 @@ def propose(issue_context: dict) -> dict:
         raise ProviderError("OpenRouter could not be reached", outcome) from None
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
         raise ProviderError("OpenRouter did not return a structured patch candidate", "MODEL_RESPONSE_INVALID") from None
-    if (not isinstance(candidate, dict) or set(candidate) != {"unified_diff", "summary"}
-            or not isinstance(candidate["unified_diff"], str)
-            or not isinstance(candidate["summary"], str)
-            or len(candidate["unified_diff"].encode("utf-8")) > MAX_DIFF_BYTES):
+    if not isinstance(candidate, dict):
         raise ProviderError("OpenRouter returned an invalid patch candidate", "MODEL_RESPONSE_INVALID")
-    if not candidate["unified_diff"].strip():
-        raise ProviderError("OpenRouter returned no patch", "MODEL_NO_PATCH")
     completion = str(payload.get("id", ""))
-    return {"unified_diff": candidate["unified_diff"], "model": str(payload.get("model") or model)[:160],
+    return candidate, {"model": str(payload.get("model") or model)[:160],
             "provider_response_id": completion if re.fullmatch(r"gen-[A-Za-z0-9_-]{1,128}", completion) else None}

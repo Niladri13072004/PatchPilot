@@ -7,12 +7,15 @@ from uuid import UUID
 from sqlalchemy import or_, select
 
 from .fixture import canonical_json, sha256
+from .fixture_git import BASE_COMMIT
 from .intake_schema import execution_authorizations, issue_preflights, repair_sessions, session_events, worker_jobs
 from .intake_store import ACTIVE_STATUSES, IntakeError, IntakeStore, now, session_select, session_view, utc
+from .localization import build_report
 from .manifest import manifest
 from .repair import Attempt, validate_evaluation
 from .repair_target import targets
-from .worker_schema import artifacts, attempts, evaluations, leases, outcomes, retries, workspaces
+from . import reproduction as issue2364
+from .worker_schema import artifacts, attempts, evaluations, leases, outcomes, proposals, retries, workspaces, repository_analyses, reproduction_reports
 
 
 LEASE_TTL = timedelta(seconds=45)
@@ -35,21 +38,203 @@ def stale() -> IntakeError:
 
 
 class WorkerStore(IntakeStore):
+    def finish_reproduction(self, lease, verdict, reason, execution, issue_description=None):
+        if verdict not in {"BLOCKED", "REPRODUCED", "NOT_REPRODUCED"} or (verdict != "BLOCKED" and not execution):
+            raise ValueError("Invalid reproduction outcome")
+        with self._write() as connection:
+            row, _, current = self._lease(connection, lease)
+            authorization = connection.scalar(select(execution_authorizations.c.sandbox_policy).where(
+                execution_authorizations.c.id == row["authorization_id"]))
+            session = session_view(connection.execute(session_select().where(
+                repair_sessions.c.id == row["session_id"])).mappings().one())
+            target = session["target"]
+            if authorization.get("test_profile") != issue2364.PROFILE or not issue2364.matches_target(
+                    target["repository_id"], target["repository"], target["issue_number"],
+                    target["issue_url"], target["base_commit_sha"]):
+                raise IntakeError(403, "REPRODUCTION_TARGET_MISMATCH", "Issue differs from authorized target")
+            if execution and (execution["run_id"], execution["controller_sha"]) != (
+                    authorization["run_id"], authorization["controller_sha"]):
+                raise ValueError("Execution did not match the authorized CI run")
+            report = {**target, "session_id": str(row["session_id"]), "job_id": str(lease.job_id),
+                      "generation": lease.generation, "verdict": verdict, "reason": reason, "execution": execution}
+            if authorization.get("static_analysis") is True:
+                criteria = (repository_analyses.c.job_id == lease.job_id,
+                            repository_analyses.c.generation == lease.generation,
+                            repository_analyses.c.session_id == row["session_id"],
+                            repository_analyses.c.base_commit_sha == target["base_commit_sha"])
+                analysis = connection.execute(select(repository_analyses).where(*criteria)).mappings().one_or_none()
+                if analysis is not None:
+                    localization = build_report(analysis, report, session["issue_title"], issue_description,
+                                                issue2364.SOURCE_BLOB)
+                    connection.execute(repository_analyses.update().where(*criteria).values(
+                        result={**(analysis["result"] or {}), "defect_localization": localization},
+                        updated_at=current))
+            connection.execute(reproduction_reports.insert().values(
+                job_id=lease.job_id, generation=lease.generation, session_id=row["session_id"],
+                verdict=verdict, report=report, created_at=current))
+            self._terminal(connection, row, "ERRORED" if verdict == "BLOCKED" else "COMPLETED", reason, False)
+            return report
+
+    def record_blocked_reproduction(self, lease, issue, reason):
+        """Record a blocked run, never a reproduction without execution evidence."""
+        if not isinstance(reason, str) or not reason or len(reason) > 200:
+            raise ValueError('Invalid blocker')
+        with self._write() as connection:
+            row, _, current = self._lease(connection, lease)
+            target = connection.execute(session_select().where(repair_sessions.c.id == row['session_id'])).mappings().one()
+            if (issue.repository_id, issue.repository, issue.issue_number, issue.issue_url, issue.target_ref, issue.base_commit_sha) != (
+                    target['github_repository_id'], target['repository'], target['issue_number'], target['issue_url'],
+                    target['target_ref'], target['base_commit_sha']):
+                raise IntakeError(403, 'REPRODUCTION_TARGET_MISMATCH', 'Issue differs from authorized target')
+            report = {'verdict': 'BLOCKED', 'reason': reason, 'session_id': str(row['session_id']),
+                      'job_id': str(lease.job_id), 'generation': lease.generation,
+                      'repository_id': issue.repository_id, 'repository': issue.repository,
+                      'issue_number': issue.issue_number, 'issue_url': issue.issue_url,
+                      'target_ref': issue.target_ref, 'base_commit_sha': issue.base_commit_sha,
+                      'execution': None}
+            existing = connection.execute(select(reproduction_reports.c.report).where(
+                reproduction_reports.c.job_id == lease.job_id,
+                reproduction_reports.c.generation == lease.generation)).scalar_one_or_none()
+            if existing is not None:
+                if existing != report:
+                    raise IntakeError(409, 'REPRODUCTION_ALREADY_RECORDED', 'A different report already exists')
+                return existing
+            connection.execute(reproduction_reports.insert().values(job_id=lease.job_id,
+                generation=lease.generation, session_id=row['session_id'], verdict='BLOCKED',
+                report=report, created_at=current))
+            return report
+
+    def reproduction_report(self, principal, session_id, *, target_id=None):
+        snapshot = self.session(principal, session_id, target_id=target_id)
+        with self.engine.connect() as connection:
+            record = connection.execute(select(reproduction_reports).join(
+                worker_jobs, worker_jobs.c.id == reproduction_reports.c.job_id).where(
+                reproduction_reports.c.session_id == session_id, worker_jobs.c.session_id == session_id,
+                reproduction_reports.c.generation == worker_jobs.c.generation)).mappings().one_or_none()
+        if record is None:
+            return None
+        report = record["report"]
+        target = snapshot["target"]
+        # Legacy BLOCKED records predate target IDs in reproduction payloads.
+        expected = {key: value for key, value in target.items() if key != "target_id" or key in report}
+        expected.update(session_id=str(session_id), job_id=str(record["job_id"]),
+                        generation=record["generation"], verdict=record["verdict"])
+        if any(report.get(key) != value for key, value in expected.items()):
+            raise IntakeError(409, "EVIDENCE_SCOPE_MISMATCH", "Reproduction evidence did not match this session")
+        return report
+
+    def begin_repository_analysis(self, lease, workspace):
+        with self._write() as connection:
+            row, _, current = self._lease(connection, lease)
+            target = connection.execute(session_select().where(repair_sessions.c.id == row['session_id'])).mappings().one()
+            attempt_id = UUID(str(workspace['attempt_id']))
+            record = connection.execute(select(workspaces).where(
+                workspaces.c.attempt_id == attempt_id, workspaces.c.job_id == lease.job_id,
+                workspaces.c.generation == lease.generation, workspaces.c.session_id == row['session_id'],
+                workspaces.c.status == 'IN_USE')).mappings().one_or_none()
+            if record is None or (workspace['repository_id'], workspace['repository'], workspace['target_ref'], workspace['base_commit_sha']) != (
+                target['github_repository_id'], target['repository'], target['target_ref'], target['base_commit_sha']):
+                raise IntakeError(403, 'WORKSPACE_TARGET_MISMATCH', 'Analysis target differs from authorization')
+            existing = connection.execute(select(repository_analyses).where(
+                repository_analyses.c.job_id == lease.job_id,
+                repository_analyses.c.generation == lease.generation)).mappings().one_or_none()
+            if existing:
+                if existing['workspace_attempt_id'] != attempt_id:
+                    raise IntakeError(409, 'ANALYSIS_CONFLICT', 'Analysis already bound to another workspace')
+                if existing['status'] == 'PENDING':
+                    connection.execute(repository_analyses.update().where(
+                        repository_analyses.c.job_id == lease.job_id, repository_analyses.c.generation == lease.generation
+                    ).values(status='RUNNING', updated_at=current))
+                    return {**existing, 'status': 'RUNNING'}
+                return dict(existing)
+            # A workspace reserved before this release may lack its PENDING row.
+            connection.execute(repository_analyses.insert().values(
+                job_id=lease.job_id, generation=lease.generation, session_id=row['session_id'],
+                workspace_attempt_id=attempt_id, base_commit_sha=target['base_commit_sha'],
+                status='RUNNING', created_at=current, updated_at=current))
+            return {'status': 'RUNNING'}
+
+    def finish_repository_analysis(self, lease, workspace, result):
+        if result.get('status') not in {'ok', 'partial', 'error'}:
+            raise ValueError('Invalid analysis status')
+        with self._write() as connection:
+            row, _, current = self._lease(connection, lease)
+            attempt_id = UUID(str(workspace['attempt_id']))
+            record = connection.execute(select(repository_analyses).where(
+                repository_analyses.c.job_id == lease.job_id, repository_analyses.c.generation == lease.generation,
+                repository_analyses.c.session_id == row['session_id'],
+                repository_analyses.c.workspace_attempt_id == attempt_id).with_for_update()).mappings().one_or_none()
+            if record is not None and record['status'] in {'COMPLETED', 'PARTIAL', 'FAILED'} and record['result'] == result:
+                return
+            if record is None or record['status'] != 'RUNNING':
+                raise IntakeError(409, 'ANALYSIS_STATE_INVALID', 'Analysis is not running')
+            state = {'ok': 'COMPLETED', 'partial': 'PARTIAL', 'error': 'FAILED'}[result['status']]
+            connection.execute(repository_analyses.update().where(
+                repository_analyses.c.job_id == lease.job_id, repository_analyses.c.generation == lease.generation
+            ).values(status=state, result=result, updated_at=current))
+
+    def analysis_for_localization(self, lease, workspace):
+        with self._write() as connection:
+            row, _, _ = self._lease(connection, lease)
+            result = connection.execute(select(repository_analyses).where(
+                repository_analyses.c.job_id == lease.job_id, repository_analyses.c.generation == lease.generation,
+                repository_analyses.c.session_id == row['session_id'],
+                repository_analyses.c.workspace_attempt_id == UUID(str(workspace['attempt_id'])),
+                repository_analyses.c.base_commit_sha == workspace['base_commit_sha'],
+            )).mappings().one_or_none()
+            if result is None or result['status'] not in {'COMPLETED', 'PARTIAL', 'FAILED'}:
+                raise IntakeError(409, 'ANALYSIS_STATE_INVALID', 'No finalized analysis for this lease and workspace')
+            return dict(result)
+
+    def record_localization(self, lease, workspace, candidates):
+        with self._write() as connection:
+            row, _, current = self._lease(connection, lease)
+            criteria = (repository_analyses.c.job_id == lease.job_id,
+                        repository_analyses.c.generation == lease.generation,
+                        repository_analyses.c.session_id == row['session_id'],
+                        repository_analyses.c.workspace_attempt_id == UUID(str(workspace['attempt_id'])),
+                        repository_analyses.c.base_commit_sha == workspace['base_commit_sha'])
+            record = connection.execute(select(repository_analyses).where(*criteria)).mappings().one_or_none()
+            if record is None or record['status'] not in {'COMPLETED', 'PARTIAL'}:
+                raise IntakeError(409, 'ANALYSIS_STATE_INVALID', 'Localization requires persisted AST evidence')
+            report = record['result']
+            if 'localization' in report:
+                if report['localization'] == candidates:
+                    return
+                raise IntakeError(409, 'ANALYSIS_CONFLICT', 'Localization already recorded')
+            connection.execute(repository_analyses.update().where(*criteria).values(
+                result={**report, 'localization': candidates}, updated_at=current))
+
+    def repository_analysis(self, principal, session_id, *, target_id=None):
+        snapshot = self.session(principal, session_id, target_id=target_id)
+        with self.engine.connect() as connection:
+            record = connection.execute(select(repository_analyses).join(
+                worker_jobs, worker_jobs.c.id == repository_analyses.c.job_id
+            ).where(repository_analyses.c.session_id == session_id,
+                    worker_jobs.c.session_id == session_id,
+                    repository_analyses.c.generation == worker_jobs.c.generation)).mappings().one_or_none()
+            if record and record['base_commit_sha'] != snapshot['base_commit_sha']:
+                raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'AST analysis did not match this session')
+        if record is None:
+            return None
+        return {**record, 'created_at': utc(record['created_at']).isoformat(),
+                'updated_at': utc(record['updated_at']).isoformat()}
+
     def workspace_target(self, lease):
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             row, _, _ = self._lease(connection, lease)
             return dict(connection.execute(session_select().where(
                 repair_sessions.c.id == row["session_id"])).mappings().one())
 
     def workspace_prepared(self, lease, workspace):
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             row, _, _ = self._lease(connection, lease)
             self._change(connection, row, "RUNNING", "LEASED", "WORKSPACE_PREPARED", {
                 "attempt_id": workspace["attempt_id"], "base_commit_sha": workspace["base_commit_sha"],
             })
 
     def reserve_workspace(self, lease, attempt_id, root, repository):
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             row, _, current = self._lease(connection, lease)
             target = connection.execute(session_select().where(
                 repair_sessions.c.id == row["session_id"])).mappings().one()
@@ -60,10 +245,15 @@ class WorkerStore(IntakeStore):
                 attempt_id=attempt_id, session_id=row["session_id"], job_id=lease.job_id,
                 generation=lease.generation, root=str(root), status="DOWNLOADING", created_at=current,
             ))
+            if repository.base_commit_sha != BASE_COMMIT:
+                connection.execute(repository_analyses.insert().values(
+                    job_id=lease.job_id, generation=lease.generation, session_id=row['session_id'],
+                    workspace_attempt_id=attempt_id, base_commit_sha=repository.base_commit_sha,
+                    status='PENDING', created_at=current, updated_at=current))
             return row["session_id"]
 
     def workspace_lease(self, lease, attempt_id, expected, new_status=None):
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             self._lease(connection, lease)
             record = connection.execute(select(workspaces).where(
                 workspaces.c.attempt_id == attempt_id, workspaces.c.job_id == lease.job_id,
@@ -117,10 +307,18 @@ class WorkerStore(IntakeStore):
             raise stale()
         return row, criteria, current
 
-    def claim(self, worker_id: UUID):
-        with self.engine.begin() as connection:
+    @staticmethod
+    def _job_profile(reproduction_only):
+        return select(repair_sessions.c.id).join(execution_authorizations,
+            execution_authorizations.c.id == repair_sessions.c.authorization_id).where(
+            repair_sessions.c.id == worker_jobs.c.session_id,
+            execution_authorizations.c.sandbox_policy["test_profile"].as_string() == issue2364.PROFILE
+        ).exists() if reproduction_only else ~WorkerStore._job_profile(True)
+
+    def claim(self, worker_id: UUID, *, reproduction_only=False):
+        with self._write() as connection:
             job_id = connection.scalar(
-                select(worker_jobs.c.id).where(worker_jobs.c.state == "READY")
+                select(worker_jobs.c.id).where(worker_jobs.c.state == "READY", self._job_profile(reproduction_only))
                 .order_by(worker_jobs.c.created_at, worker_jobs.c.id).limit(1)
                 .with_for_update(skip_locked=True)
             )
@@ -135,7 +333,7 @@ class WorkerStore(IntakeStore):
             connection.execute(worker_jobs.update().where(worker_jobs.c.id == job_id).values(generation=generation))
             connection.execute(leases.insert().values(
                 job_id=job_id, generation=generation, worker_id=worker_id,
-                heartbeat_at=current, expires_at=current + LEASE_TTL,
+                heartbeat_at=current, expires_at=min(current + LEASE_TTL, utc(row["created_at"]) + RUN_TTL),
             ))
             self._change(connection, row, "RUNNING", "LEASED", "WORKER_CLAIMED", {"generation": generation})
             authorization = connection.execute(
@@ -144,7 +342,7 @@ class WorkerStore(IntakeStore):
             return Lease(job_id, generation, worker_id), authorization
 
     def heartbeat(self, lease: Lease) -> None:
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             row, criteria, current = self._lease(connection, lease)
             expires = min(current + LEASE_TTL, utc(row["created_at"]) + RUN_TTL)
             connection.execute(leases.update().where(*criteria).values(heartbeat_at=current, expires_at=expires))
@@ -152,7 +350,7 @@ class WorkerStore(IntakeStore):
     def progress(self, lease: Lease, stage: str) -> None:
         if stage not in {"BASELINE", "PROPOSING_PATCH", "VERIFYING_PATCH"}:
             raise ValueError("Unknown repair stage")
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             row, _, _ = self._lease(connection, lease)
             self._change(connection, row, "RUNNING", "LEASED", "STAGE_STARTED", {"stage": stage})
 
@@ -163,6 +361,7 @@ class WorkerStore(IntakeStore):
 
     def _terminal(self, connection, row, status, reason, has_evaluation):
         self._revoke(connection, row)
+        self._stop_analysis(connection, row, "CANCELLED" if status == "CANCELLED" else "FAILED", reason)
         connection.execute(outcomes.insert().values(
             job_id=row["id"], reason=reason, completed_at=now(connection), has_evaluation=has_evaluation,
         ))
@@ -170,23 +369,26 @@ class WorkerStore(IntakeStore):
 
     def cancel(self, principal: str, session_id: UUID, *, target_id: str | None = None) -> None:
         self.session(principal, session_id, target_id=target_id)
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             row = self._job(connection, worker_jobs.c.session_id == session_id, repair_sessions.c.principal_id == principal)
             if row is None:
                 raise IntakeError(404, "REPAIR_NOT_FOUND", "Repair session not found")
             if row["status"] in TERMINAL or row["status"] == "CANCELLING":
                 return
+            self._stop_analysis(connection, row, "CANCELLED", "OPERATOR_CANCELLED")
             if row["state"] == "READY":
                 self._terminal(connection, row, "CANCELLED", "OPERATOR_CANCELLED", False)
                 return
             self._revoke(connection, row)
             self._change(connection, row, "CANCELLING", "TEARDOWN", "CANCELLATION_REQUESTED")
 
-    def expire_leases(self) -> None:
-        with self.engine.begin() as connection:
+    def expire_leases(self, *, reproduction_only=False) -> None:
+        with self._write() as connection:
             current = now(connection)
             jobs = connection.scalars(
-                select(leases.c.job_id).where(leases.c.revoked_at.is_(None), leases.c.expires_at <= current)
+                select(leases.c.job_id).join(worker_jobs, worker_jobs.c.id == leases.c.job_id)
+                .where(leases.c.revoked_at.is_(None), leases.c.expires_at <= current,
+                       self._job_profile(reproduction_only))
             ).all()
             for job_id in jobs:
                 row = self._job(connection, worker_jobs.c.id == job_id)
@@ -197,20 +399,21 @@ class WorkerStore(IntakeStore):
                 ))
                 if utc(expired) > now(connection):
                     continue
+                self._stop_analysis(connection, row, "ABANDONED", "WORKER_LEASE_EXPIRED")
                 self._revoke(connection, row)
                 self._change(connection, row, "RECOVERING", "RECOVERY_PENDING", "WORKER_LEASE_EXPIRED")
 
-    def cleanup_targets(self):
+    def cleanup_targets(self, *, reproduction_only=False):
         with self.engine.connect() as connection:
             return connection.execute(
                 select(worker_jobs.c.id, worker_jobs.c.generation)
-                .where(worker_jobs.c.state.in_(("RECOVERY_PENDING", "TEARDOWN")))
+                .where(worker_jobs.c.state.in_(("RECOVERY_PENDING", "TEARDOWN")), self._job_profile(reproduction_only))
                 .order_by(worker_jobs.c.created_at),
             ).all()
 
     def reconciled(self, job_id: UUID, generation: int) -> None:
         """Call only after the worker has confirmed all generation resources are gone."""
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             row = self._job(connection, worker_jobs.c.id == job_id)
             if row is None or row["generation"] != generation or row["state"] not in {"RECOVERY_PENDING", "TEARDOWN"}:
                 return
@@ -224,17 +427,27 @@ class WorkerStore(IntakeStore):
                 self._change(connection, row, "QUEUED", "READY", "WORKER_RECOVERY_REQUEUED")
 
     def needs_cleanup(self, lease: Lease) -> None:
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             row, _, _ = self._lease(connection, lease)
             self._revoke(connection, row)
+            self._stop_analysis(connection, row, "FAILED", "CLEANUP_REQUIRED")
             self._change(connection, row, "CLEANING_UP", "TEARDOWN", "CLEANUP_REQUIRED")
+
+    @staticmethod
+    def _stop_analysis(connection, row, state, reason):
+        connection.execute(repository_analyses.update().where(
+            repository_analyses.c.job_id == row["id"],
+            repository_analyses.c.generation == row["generation"],
+            repository_analyses.c.status.in_(("PENDING", "RUNNING")),
+        ).values(status=state, result={"status": "error", "reason": reason, "files": []},
+                 updated_at=now(connection)))
 
     def record_attempt(self, lease: Lease, attempt: Attempt, diff: bytes) -> None:
         if attempt.job_id != lease.job_id.hex or attempt.lease_generation != lease.generation:
             raise stale()
         if sha256(diff) != attempt.diff_sha256:
             raise ValueError("Candidate bytes do not match the immutable attempt")
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             row, _, current = self._lease(connection, lease)
             data = asdict(attempt)
             existing = connection.execute(select(attempts.c.provenance, attempts.c.candidate).where(
@@ -251,7 +464,7 @@ class WorkerStore(IntakeStore):
             self._change(connection, row, "RUNNING", "LEASED", "PATCH_ATTEMPT_RECORDED", {"attempt_id": attempt.id})
 
     def finish(self, lease: Lease, report: dict | None, diff: bytes | None, error=None) -> None:
-        with self.engine.begin() as connection:
+        with self._write() as connection:
             row = self._job(connection, worker_jobs.c.id == lease.job_id)
             if row and row["status"] == "COMPLETED" and row["generation"] == lease.generation and report is not None:
                 accepted = connection.execute(
@@ -357,23 +570,37 @@ class WorkerStore(IntakeStore):
                         or any(verification.get(key) != value for key, value in snapshot["target"].items())):
                     raise IntakeError(409, "EVIDENCE_SCOPE_MISMATCH", "The verification manifest did not match this repair")
             snapshot.update(reason=outcome["reason"], report=report, expires_at=outcome["expires_at"])
+            snapshot["reproduction"] = self.reproduction_report(principal, session_id, target_id=target_id)
+            snapshot["analysis"] = self.repository_analysis(principal, session_id, target_id=target_id)
         return snapshot
 
-    def purge(self) -> None:
-        with self.engine.begin() as connection:
+    def purge(self, *, reproduction_only=None) -> None:
+        with self._write() as connection:
             current = now(connection)
-            connection.execute(issue_preflights.delete().where(issue_preflights.c.expires_at <= current))
-            connection.execute(artifacts.update().where(
-                artifacts.c.expires_at <= current, artifacts.c.content.is_not(None),
-            ).values(content=None))
-            connection.execute(attempts.update().where(
-                attempts.c.created_at <= current - ARTIFACT_TTL, attempts.c.candidate.is_not(None),
-            ).values(candidate=None))
+            expired_previews = issue_preflights.delete().where(issue_preflights.c.expires_at <= current)
+            if reproduction_only is True:
+                expired_previews = expired_previews.where(
+                    issue_preflights.c.github_repository_id == issue2364.REPOSITORY_ID,
+                    issue_preflights.c.issue_number == issue2364.ISSUE_NUMBER,
+                    issue_preflights.c.base_commit_sha == issue2364.BASE_SHA,
+                )
+            connection.execute(expired_previews)
+            if reproduction_only is not True:
+                connection.execute(artifacts.update().where(
+                    artifacts.c.expires_at <= current, artifacts.c.content.is_not(None),
+                ).values(content=None))
+                connection.execute(attempts.update().where(
+                    attempts.c.created_at <= current - ARTIFACT_TTL, attempts.c.candidate.is_not(None),
+                ).values(candidate=None))
+            if reproduction_only is not False:
+                connection.execute(proposals.update().where(proposals.c.artifact_expires_at <= current,
+                    proposals.c.diff.is_not(None)).values(diff=None))
             expired = connection.execute(
                 select(worker_jobs.c.id, worker_jobs.c.session_id, repair_sessions.c.authorization_id)
                 .join(outcomes, outcomes.c.job_id == worker_jobs.c.id)
                 .join(repair_sessions, repair_sessions.c.id == worker_jobs.c.session_id)
                 .where(outcomes.c.completed_at <= current - EVENT_TTL,
+                       True if reproduction_only is None else self._job_profile(reproduction_only),
                        ~select(workspaces.c.attempt_id).where(
                            workspaces.c.job_id == worker_jobs.c.id, workspaces.c.status != "CLEANED"
                        ).exists()).limit(100)
@@ -385,6 +612,9 @@ class WorkerStore(IntakeStore):
             connection.execute(artifacts.delete().where(artifacts.c.attempt_id.in_(attempt_ids)))
             connection.execute(evaluations.delete().where(evaluations.c.job_id.in_(job_ids)))
             connection.execute(attempts.delete().where(attempts.c.job_id.in_(job_ids)))
+            connection.execute(proposals.delete().where(proposals.c.job_id.in_(job_ids)))
+            connection.execute(repository_analyses.delete().where(repository_analyses.c.job_id.in_(job_ids)))
+            connection.execute(reproduction_reports.delete().where(reproduction_reports.c.job_id.in_(job_ids)))
             connection.execute(workspaces.delete().where(workspaces.c.job_id.in_(job_ids)))
             connection.execute(outcomes.delete().where(outcomes.c.job_id.in_(job_ids)))
             connection.execute(leases.delete().where(leases.c.job_id.in_(job_ids)))
