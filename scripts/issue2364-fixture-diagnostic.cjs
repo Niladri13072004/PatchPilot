@@ -105,10 +105,13 @@ async function main() {
     });
     await context.route('**/*', route => {
       const url = new URL(route.request().url());
+      console.log(JSON.stringify({ts:Date.now(),event:'route_intercept',url:url.origin+url.pathname,navigation:route.request().isNavigationRequest(),serviceWorker:!!route.request().serviceWorker()}));
       if (url.hostname !== 'chatgpt.com' || !route.request().isNavigationRequest()) return route.abort();
       return route.fulfill({ contentType: 'text/html', body: '<!doctype html><main>Unable to load conversation <button type="button">Retry</button></main>' });
     });
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker', { timeout: 10000 });
+    worker.on('console', message => console.log(JSON.stringify({ts:Date.now(),event:'worker_console',text:message.text()})));
+    console.log(JSON.stringify({ts:Date.now(),event:'worker_loopback_probe',result:await worker.evaluate(() => fetch('http://127.0.0.1:8765/hello').then(r=>r.text()).catch(e=>'ERROR: '+String(e)))}));
     const browserVersion = context.browser()?.version() || await worker.evaluate(() => navigator.userAgent);
     let serial = 0;
     async function command(page, action, value) {
