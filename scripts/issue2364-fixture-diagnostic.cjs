@@ -80,12 +80,12 @@ async function main() {
       response.writeHead(status, { 'Content-Type': 'application/json' });
       response.end(JSON.stringify(data));
     };
-    if (url.pathname === '/hello') return answer({ app: 'chat-on-steroids', bridge: 15, paired: true,
-      activitySettlement: ledger.instance });
+    if (url.pathname === '/hello') return answer({ app: 'chat-on-steroids', bridge: 15, paired: true });
     if (url.pathname === '/pair') return answer({ token: 'integration-fixture-only' });
     if (url.pathname === '/activity/settlement') {
       if (request.headers.authorization !== 'Bearer integration-fixture-only')
         return answer({error:'unauthorised'}, 401);
+      if (request.method === 'GET') return answer({instance:ledger.instance});
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       const query = JSON.parse(Buffer.concat(chunks));

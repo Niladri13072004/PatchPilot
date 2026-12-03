@@ -155,7 +155,7 @@ index 00000000..0fdb48cf
 +  return { reserve, run, cancel, reconcile };
 +}
 diff --git a/extension/background.js b/extension/background.js
-index e3617ad2..c9f349da 100644
+index e3617ad2..7f7a9935 100644
 --- a/extension/background.js
 +++ b/extension/background.js
 @@ -22,6 +22,7 @@
@@ -166,15 +166,7 @@ index e3617ad2..c9f349da 100644
  // Side-effect import: CLF_I18N serves catalogs to content scripts, which cannot read them.
  import './i18n.js';
  
-@@ -155,6 +156,7 @@ let pairingError = null;
-  * request re-checks immediately, so nothing is lost by believing a recent answer.
-  */
- let portCheckedAt = 0;
-+let activitySettlementInstance = null;
- let portCompatible = null;
- let appVersion = null;
- let appProtocol = null;
-@@ -1027,7 +1029,7 @@ async function deliverConversationJournal(conversationId) {
+@@ -1027,7 +1028,7 @@ async function deliverConversationJournal(conversationId) {
  
  // -------------------------------------------------------------------- transport
  
@@ -183,7 +175,7 @@ index e3617ad2..c9f349da 100644
    const controller = new AbortController();
    const external = init.signal;
    const abort = () => controller.abort();
-@@ -1038,7 +1040,7 @@ async function fetchBounded(url, init = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+@@ -1038,7 +1039,7 @@ async function fetchBounded(url, init = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
    // used to put on screen in place of anything a reader could act on.
    const timer = setTimeout(() => controller.abort(new Error(TIMED_OUT)), timeoutMs);
    try {
@@ -192,50 +184,40 @@ index e3617ad2..c9f349da 100644
    } finally {
      clearTimeout(timer);
      if (external && typeof external.removeEventListener === 'function') external.removeEventListener('abort', abort);
-@@ -1174,7 +1176,7 @@ function discover(force = false) {
- async function discoverNow(force) {
-   await load();
-   if (port !== null && !force) {
--    if (Date.now() - portCheckedAt < PORT_TRUST_MS) return { port, paired: token !== null, compatible: portCompatible !== false, version: appVersion, bridge: appProtocol };
-+    if (Date.now() - portCheckedAt < PORT_TRUST_MS) return { port, paired: token !== null, compatible: portCompatible !== false, version: appVersion, bridge: appProtocol, activitySettlementInstance };
-     const body = await hello(port);
-     if (body) {
-       if (body.disconnected === true) await latchAppDisconnect();
-@@ -1182,7 +1184,8 @@ async function discoverNow(force) {
-       portCompatible = body.compatible !== false && body.bridge === BRIDGE_PROTOCOL;
-       appVersion = typeof body.version === 'string' ? body.version : null;
-       appProtocol = Number.isFinite(Number(body.bridge)) ? Number(body.bridge) : null;
--      return { port, paired: body.paired === true, compatible: portCompatible, version: appVersion, bridge: appProtocol };
-+      activitySettlementInstance = typeof body.activitySettlement === 'string' ? body.activitySettlement : null;
-+      return { port, paired: body.paired === true, compatible: portCompatible, version: appVersion, bridge: appProtocol, activitySettlementInstance };
-     }
-   }
-   for (const candidate of PORTS) {
-@@ -1195,7 +1198,8 @@ async function discoverNow(force) {
-       appVersion = typeof body.version === 'string' ? body.version : null;
-       appProtocol = Number.isFinite(Number(body.bridge)) ? Number(body.bridge) : null;
-       await persist();
--      return { port: candidate, paired: body.paired === true, compatible: portCompatible, version: appVersion, bridge: appProtocol };
-+      activitySettlementInstance = typeof body.activitySettlement === 'string' ? body.activitySettlement : null;
-+      return { port: candidate, paired: body.paired === true, compatible: portCompatible, version: appVersion, bridge: appProtocol, activitySettlementInstance };
-     }
-   }
-   port = null;
-@@ -1203,6 +1207,7 @@ async function discoverNow(force) {
-   portCompatible = null;
-   appVersion = null;
-   appProtocol = null;
-+  activitySettlementInstance = null;
+@@ -1230,6 +1231,24 @@ async function latchAppDisconnect() {
    await persist();
-   return null;
  }
-@@ -1245,9 +1250,12 @@ async function call(path, init = {}, retried = false) {
+ 
++let activitySettlementDiscovery;
++function discoverActivitySettlement() {
++  const cached = activitySettlementDiscovery;
++  if (cached?.port === port && cached.checkedAt === portCheckedAt && cached.token === token) return cached.result;
++  const discovery = { port, checkedAt: portCheckedAt, token };
++  discovery.result = call('/activity/settlement', { timeoutMs: 2000 }).then(reply => {
++    if (port !== discovery.port || token !== discovery.token || portCheckedAt !== discovery.checkedAt) return null;
++    if (reply.ok && typeof reply.data?.instance === 'string') return { instance: reply.data.instance };
++    if (reply.status === 404) return { instance: null }; // Older Bridge, without settlement proof.
++    return null;
++  }).catch(() => null).then(result => {
++    if (!result && activitySettlementDiscovery === discovery) activitySettlementDiscovery = null;
++    return result;
++  });
++  activitySettlementDiscovery = discovery;
++  return discovery.result;
++}
++
+ /** One authenticated request. Returns { ok, status, data } and never throws. */
+ async function call(path, init = {}, retried = false) {
+   await load();
+@@ -1245,9 +1264,14 @@ async function call(path, init = {}, retried = false) {
      const got = await provision();
      if (!got.ok) return { ok: false, status: 401, error: got.error || 'not_paired' };
    }
 -  const { timeoutMs = REQUEST_TIMEOUT_MS, isCurrent, ...rest } = init;
 +  const { timeoutMs = REQUEST_TIMEOUT_MS, isCurrent, activityRequest, ...rest } = init;
-+  const tracked = activityRequest && found.activitySettlementInstance;
++  const settlement = activityRequest ? await discoverActivitySettlement() : null;
++  if (activityRequest && (!settlement || port !== found.port)) return { ok: false, error: 'activity_settlement_unavailable' };
++  const tracked = Boolean(settlement?.instance);
    if (isCurrent && !isCurrent()) return { ok: false, status: 0, error: 'stale_document' };
    try {
 +    if (activityRequest?.signal.aborted) return { ok: false, error: 'activity_cancelled' };
@@ -243,12 +225,12 @@ index e3617ad2..c9f349da 100644
      const response = await fetchBounded(
        `http://127.0.0.1:${found.port}${path}`,
        {
-@@ -1256,12 +1264,24 @@ async function call(path, init = {}, retried = false) {
+@@ -1256,12 +1280,24 @@ async function call(path, init = {}, retried = false) {
          headers: {
            ...(init.body ? { 'content-type': 'application/json' } : {}),
            ...versionHeaders(),
 +          ...(tracked ? { 'x-activity-operation': JSON.stringify({
-+            ...activityRequest.marker, instance: found.activitySettlementInstance
++            ...activityRequest.marker, instance: settlement.instance
 +          }) } : {}),
            authorization: `Bearer ${token}`
          }
@@ -270,7 +252,7 @@ index e3617ad2..c9f349da 100644
      if (response.status === 401) {
        if (data && data.error === 'browser_disconnected') {
          await latchAppDisconnect();
-@@ -1284,6 +1304,7 @@ async function call(path, init = {}, retried = false) {
+@@ -1284,6 +1320,7 @@ async function call(path, init = {}, retried = false) {
      return { ok: response.ok, status: response.status, data };
    } catch (err) {
      const detail = String(err && err.message ? err.message : err);
@@ -278,7 +260,7 @@ index e3617ad2..c9f349da 100644
      // A deadline disproves nothing about where the app is. It answered on this port, and the
      // request simply outlived the wait — so keep the port, and say so in a way the caller can
      // act on. Dropping it here made every slow answer cost a rediscovery as well.
-@@ -5125,11 +5146,11 @@ const HANDLERS = {
+@@ -5125,11 +5162,11 @@ const HANDLERS = {
        ? { ...result, data: { ...result.data, projectBound: binding.projectBound } }
        : result;
    },
@@ -293,7 +275,7 @@ index e3617ad2..c9f349da 100644
      // Goal drafts are conversation-scoped in the app but browser writes are tab-scoped. Tell
      // the app which tab is polling so two tabs showing the same chat cannot both receive and
      // submit one ready Goal draft.
-@@ -5142,16 +5163,19 @@ const HANDLERS = {
+@@ -5142,16 +5179,19 @@ const HANDLERS = {
        (typeof message.generating === 'boolean' ? `&generating=${message.generating ? 1 : 0}` : '') +
        (typeof message.approval === 'boolean' ? `&approval=${message.approval ? 1 : 0}` : '') +
        approvalQuery(message);
@@ -317,7 +299,7 @@ index e3617ad2..c9f349da 100644
    },
    /** Reads one already-recorded call only for the exact currently bound page document. */
    async activity_detail(message, _sender, source) {
-@@ -5666,7 +5690,90 @@ function publishCompanionDiagnostics(changed = false) {
+@@ -5666,7 +5706,90 @@ function publishCompanionDiagnostics(changed = false) {
    return work;
  }
  
@@ -408,7 +390,7 @@ index e3617ad2..c9f349da 100644
    const handler = message && typeof message.type === 'string' ? HANDLERS[message.type] : null;
    if (!handler) {
      sendResponse({ ok: false, error: 'unknown_message' });
-@@ -5688,7 +5795,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+@@ -5688,7 +5811,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
      'usage_observation',
      'events',
      'bind',
@@ -684,7 +666,7 @@ index 00000000..64d8526c
 +  return { instance, admit, proof };
 +}
 diff --git a/src/main/bridge.ts b/src/main/bridge.ts
-index a948c1ec..cb718521 100644
+index a948c1ec..f360a6ac 100644
 --- a/src/main/bridge.ts
 +++ b/src/main/bridge.ts
 @@ -16,6 +16,7 @@ import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
@@ -734,19 +716,12 @@ index a948c1ec..cb718521 100644
        'access-control-allow-methods': 'GET, POST, OPTIONS',
        // Chrome asks for this before letting an extension reach a loopback address.
        'access-control-allow-private-network': 'true',
-@@ -3281,6 +3294,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
-         app: 'chat-on-steroids',
-         version: APP_VERSION,
-         bridge: BRIDGE_PROTOCOL,
-+        activitySettlement: activitySettlement.instance,
-         // Unknown, not incompatible, for a caller that states no protocol (curl in a bug report).
-         compatible: extensionProtocol(req) === null ? null : protocolCompatible(req),
-         paired: stored !== null && stored !== BROWSER_DISCONNECTED,
-@@ -4358,11 +4372,29 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
+@@ -4358,11 +4371,30 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
  
    // The ordinary activity feed contains only summaries of calls this app made — never the
    // argument/result previews exposed by the explicit one-call disclosure route above.
 +  if (route === '/activity/settlement') {
++    if (req.method === 'GET') return json(res, 200, { instance: activitySettlement.instance }, origin);
 +    if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' }, origin);
 +    let body: unknown;
 +    try { body = await readBody(req, 1024); } catch { return json(res, 400, { error: 'bad_request' }, origin); }
@@ -787,7 +762,7 @@ index a948c1ec..cb718521 100644
      const approvalReply = (): { approvalAnswer?: NonNullable<ReturnType<typeof approvalAnswerFor>> } => {
        const answer = approvalAnswerFor(id);
 diff --git a/test/bridge.test.ts b/test/bridge.test.ts
-index 95a27c50..4b21535e 100644
+index 95a27c50..8f2fea58 100644
 --- a/test/bridge.test.ts
 +++ b/test/bridge.test.ts
 @@ -9,7 +9,7 @@
@@ -816,13 +791,15 @@ index 95a27c50..4b21535e 100644
    if (payload !== null) {
      headers['content-type'] = 'application/json';
      headers['content-length'] = String(Buffer.byteLength(payload));
-@@ -397,6 +398,34 @@ async function pair(): Promise<string> {
+@@ -397,6 +398,36 @@ async function pair(): Promise<string> {
    return token;
  }
  
 +it('serves authenticated terminal activity proof over the real Bridge HTTP route', async () => {
 +  await pair();
-+  const hello = await request('GET', '/hello');
++  expect((await request('GET', '/activity/settlement', { auth: null })).status).toBe(401);
++  const capabilities = await request('GET', '/activity/settlement');
++  expect(capabilities.status).toBe(200);
 +  const operationId = randomUUID(), documentId = randomUUID(), conversation = randomUUID();
 +  const tab = 23, epoch = 4, browserNavigation = 8, issuedAt = Date.now();
 +  const proofKey = randomUUID(), challenge = randomUUID();
@@ -832,7 +809,7 @@ index 95a27c50..4b21535e 100644
 +  expect((await proof(query, null)).status).toBe(401);
 +  expect((await proof(query)).status).toBe(409);
 +  const path = `/activity?conversationId=${conversation}&goalClient=${tab}`;
-+  const activityOperation = JSON.stringify({ ...binding, proofKey, instance: hello.body.activitySettlement });
++  const activityOperation = JSON.stringify({ ...binding, proofKey, instance: capabilities.body.instance });
 +  const reply = await request('GET', path, { activityOperation });
 +  expect(reply.status).toBe(200);
 +  expect(reply.headers['x-activity-settled']).toBe(operationId);
