@@ -1,7 +1,13 @@
 import unittest
+from io import BytesIO
+import json
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
-from patchpilot.github_pr import CHECK, CHECK_APP_ID, GitHubPRClient, HEAD, PRPolicy, PublicationError, protection, publish, reviews
+from patchpilot.fixture import sha256
+from patchpilot.github_pr import (
+    CHECK, CHECK_APP_ID, GitHubPRClient, HEAD, PRPolicy, PublicationError, protection, publish, read_verified, reviews,
+)
 
 
 class GitHubPRTests(unittest.TestCase):
@@ -72,3 +78,41 @@ class GitHubPRTests(unittest.TestCase):
             result = reviews(client, self.policy, 2)
         self.assertEqual(result["reviews"][0]["commit_sha"], "c" * 40)
         self.assertEqual(result["reviews"][0]["state"], "CHANGES_REQUESTED")
+
+    def test_verification_requires_matching_artifact_and_check_identity(self):
+        client = Mock(spec=GitHubPRClient)
+        candidate = b"patch"
+        check = {"name":CHECK, "head_sha":self.head, "conclusion":"success", "app":{"id":CHECK_APP_ID},
+                 "external_id":"5:1", "details_url":"https://github.com/owner/fixture/runs/123"}
+
+        def run(*, verdict="VERIFIED", check_row=check, artifact_head=self.head):
+            evidence = BytesIO()
+            report = {**self.report, "verdict":verdict,
+                      "attempt":{**self.report["attempt"], "image_digest":"sha256:" + "a" * 64}}
+            with ZipFile(evidence, "w") as archive:
+                archive.writestr("verification.json", json.dumps({
+                    "run_id":5, "run_attempt":1, "repository_id":17, "base_sha":self.policy.base_sha,
+                    "head_sha":artifact_head, "patch_sha256":sha256(candidate), "report":report,
+                }))
+            raw = evidence.getvalue()
+            client.request.side_effect = [
+                {"id":13, "path":".github/workflows/patchpilot-pr-fixture.yml"},
+                {"id":5, "workflow_id":13, "head_sha":self.policy.base_sha, "event":"workflow_dispatch",
+                 "conclusion":"success", "repository":{"id":17}, "run_attempt":1},
+                {"artifacts":[{"id":6, "name":"patchpilot-verification-1", "expired":False,
+                               "size_in_bytes":len(raw), "digest":"sha256:" + sha256(raw)}]},
+                "https://artifacts.example.invalid",
+                {"check_runs":[check_row]},
+            ]
+            with patch("patchpilot.github_pr._archive", return_value=raw), \
+                    patch("patchpilot.github_pr.validate_evaluation") as validate:
+                result = read_verified(client, self.policy, self.head, 5, candidate)
+                validate.assert_called_once()
+                return result
+
+        self.assertEqual(run()[0]["verdict"], "VERIFIED")
+        for kwargs in ({"verdict":"INCONCLUSIVE"}, {"verdict":"UNVERIFIED"},
+                       {"artifact_head":"c" * 40}, {"check_row":{**check, "external_id":"7:1"}},
+                       {"check_row":{**check, "app":{"id":1}}}):
+            with self.assertRaises(PublicationError):
+                run(**kwargs)

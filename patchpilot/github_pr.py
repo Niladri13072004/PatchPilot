@@ -209,7 +209,7 @@ def read_verified(client, policy, head, run_id, patch):
     checks = client.request(policy.api + f"/commits/{head}/check-runs?" + query)["check_runs"]
     link = f"https://github.com/{policy.repository}/actions/runs/{run_id}"
     if not any(check.get("name") == CHECK and check.get("head_sha") == head
-               and check.get("conclusion") == "success" and check.get("details_url") == link
+               and check.get("conclusion") == "success" and check.get("external_id") == f"{run_id}:{attempt}"
                and check.get("app", {}).get("id") == CHECK_APP_ID for check in checks):
         raise PublicationError("The trusted verification status is missing on this commit")
     return report, link + f"/artifacts/{item['id']}"
