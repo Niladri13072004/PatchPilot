@@ -95,6 +95,11 @@ jobs:
           if sudo test -f /opt/issue2364/output/browser/result.json; then
             sudo cat /opt/issue2364/output/browser/result.json > evidence/browser-result.json
           fi
+          if test -d target/.git; then
+            git -C target diff --cached --binary --no-ext-diff --abbrev=8 > evidence/after.diff
+            sha256sum evidence/after.diff > evidence/after-sha256.txt
+            echo 'dd9909a5dad3d7d1ab90f96f1fbec3f7016ccc543f834315b8c589837f773466  evidence/after.diff' | sha256sum -c
+          fi
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
@@ -108,5 +113,7 @@ jobs:
             evidence/mv3-smoke.log
             evidence/focused.log
             evidence/browser-result.json
+            evidence/after.diff
+            evidence/after-sha256.txt
           if-no-files-found: warn
           retention-days: 7

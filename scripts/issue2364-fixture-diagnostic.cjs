@@ -123,7 +123,7 @@ async function main() {
       }, { action, value, seq });
       await page.waitForFunction(seq => document.documentElement.hasAttribute('data-result-' + seq), seq, { timeout: 12000 });
       const data = JSON.parse(await page.locator('html').getAttribute('data-result-' + seq));
-      assert.equal(data.result?.error, undefined);
+      if (action !== 'ipc') assert.equal(data.result?.error, undefined);
       return data.result;
     }
     async function tab() {
@@ -134,7 +134,7 @@ async function main() {
       const baseline = activityCount;
       await page.goto('https://chatgpt.com/c/' + A);
       await page.waitForFunction(() => document.documentElement.dataset.probe === 'ready');
-      await page.locator('button').evaluate(button => button.addEventListener('click', () => {
+      await page.getByRole('button', { name: 'Retry', exact: true }).evaluate(button => button.addEventListener('click', () => {
         button.dataset.clicks = String(Number(button.dataset.clicks || 0) + 1);
       }));
       console.log(JSON.stringify({ts:Date.now(),event:'wait_first_activity',baseline,activityCount}));
@@ -147,7 +147,7 @@ async function main() {
       })));
       return page;
     }
-    const clicks = async page => Number(await page.locator('button').getAttribute('data-clicks') || 0);
+    const clicks = async page => Number(await page.getByRole('button', { name: 'Retry', exact: true }).getAttribute('data-clicks') || 0);
     async function check(name, run) {
       let page;
       try {
@@ -286,6 +286,8 @@ async function main() {
       const ack = await command(page, 'ipc', { type: 'activity_cancel', ...identity, operationId, cancellationId });
       assert.equal(ack.state, 'UNKNOWN');
       assert.equal(ack.ok, false);
+      assert.equal(ack.operationId, operationId);
+      assert.equal(ack.cancellationId, cancellationId);
       assert.equal((await request).state, 'UNKNOWN');
       const blocked = await command(page, 'ipc', { type: 'activity_reserve', ...identity });
       assert.equal(blocked.error, 'activity_unknown_blocked');
@@ -314,14 +316,26 @@ async function main() {
         const { targetInfos } = await cdp.send('Target.getTargets');
         const liveWorker = targetInfos.find(target => target.type === 'service_worker' && target.url === worker.url());
         assert.ok(liveWorker, 'Chrome did not expose the MV3 worker target');
+        console.log(JSON.stringify({ts:Date.now(),event:'worker_before_stop',targetId:liveWorker.targetId}));
+        const before = await worker.evaluate(async () => {
+          const [tab] = await chrome.tabs.query({active:true,lastFocusedWindow:true});
+          const key = 'activityOperation:' + tab.id;
+          return {tab:tab.id,marker:(await chrome.storage.session.get(key))[key]};
+        });
+        console.log(JSON.stringify({ts:Date.now(),event:'worker_marker_before',...before}));
+        assert.ok(before.marker?.operationId, 'worker must persist an active operation marker');
         const stopped = new Promise(resolve => worker.once('close', resolve));
-        assert.equal((await cdp.send('Target.closeTarget', { targetId: liveWorker.targetId })).success, true);
-        assert.equal(await Promise.race([stopped.then(() => true), delay(5000).then(() => false)]), true);
+        await cdp.send('ServiceWorker.enable');
+        await cdp.send('ServiceWorker.stopAllWorkers');
+        const closed = await Promise.race([stopped.then(() => true), delay(5000).then(() => false)]);
+        console.log(JSON.stringify({ts:Date.now(),event:'worker_stop_observed',closed}));
+        assert.equal(closed, true, 'Chrome must close the MV3 worker before recovery is checked');
       } finally { await cdp.detach(); }
       const count = activityCount;
       const reply = await command(page, 'ipc', {
         type: 'activity_reserve', conversationId: A, navigationEpoch: 0, activityEpoch: 0
       });
+      console.log(JSON.stringify({ts:Date.now(),event:'worker_recovery_reply',reply,activityCount,count}));
       assert.equal(reply.error, 'activity_unknown_blocked');
       assert.equal(activityCount, count);
       await command(page, 'clock', 30001);
