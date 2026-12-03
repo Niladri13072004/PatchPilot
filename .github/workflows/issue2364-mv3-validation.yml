@@ -2,7 +2,7 @@ name: Issue 2364 isolated MV3 validation
 on:
   workflow_dispatch:
   push:
-    branches: [ci/issue-2364-mv3-validation]
+    branches: [ci/issue-2364-bridge-settlement]
 permissions:
   contents: read
 jobs:
@@ -20,19 +20,22 @@ jobs:
           ref: 7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec
           persist-credentials: false
           path: target
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
       - name: Verify candidate inputs
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p evidence
           test "$(git -C target rev-parse HEAD)" = 7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec
-          echo 'dd9909a5dad3d7d1ab90f96f1fbec3f7016ccc543f834315b8c589837f773466  controller/scripts/issue2364-transport-candidate.diff' | sha256sum -c
-          git -C target apply --check "$PWD/controller/scripts/issue2364-transport-candidate.diff"
-          git -C target apply "$PWD/controller/scripts/issue2364-transport-candidate.diff"
-          git -C target add -- extension/activity-lifecycle.mjs extension/background.js extension/content.js extension/manifest.json test/patchpilot-activity-gate.test.cjs test/patchpilot-activity-integration.cjs test/patchpilot-activity-lifecycle.test.mjs
+          echo '1cbf903159ba609f4f84f43c6c1e89032fd37e8ffd961943fde2360f3009fc36  controller/scripts/issue2364-bridge-settlement.diff' | sha256sum -c
+          git -C target apply --check "$PWD/controller/scripts/issue2364-bridge-settlement.diff"
+          git -C target apply "$PWD/controller/scripts/issue2364-bridge-settlement.diff"
+          git -C target add -- extension/activity-lifecycle.mjs extension/background.js extension/content.js extension/manifest.json src/main/activity-settlement.ts src/main/bridge.ts test/bridge.test.ts test/patchpilot-activity-gate.test.cjs test/patchpilot-activity-integration.cjs test/patchpilot-activity-lifecycle.test.mjs
           git -C target diff --cached --binary --no-ext-diff --abbrev=8 > evidence/applied.diff
-          echo 'dd9909a5dad3d7d1ab90f96f1fbec3f7016ccc543f834315b8c589837f773466  evidence/applied.diff' | sha256sum -c
-          printf '%s\n' 'candidate commit 57a36e0cfed2b7a1b65480ac88ec40a5f9812763' > evidence/provenance.txt
+          echo '1cbf903159ba609f4f84f43c6c1e89032fd37e8ffd961943fde2360f3009fc36  evidence/applied.diff' | sha256sum -c
+          printf '%s\n' 'candidate commit e0a15e0c3976765885b987b2b5bbb26f45c29f6d' > evidence/provenance.txt
           uname -a >> evidence/provenance.txt
       - name: Install pinned test driver
         env:
@@ -51,11 +54,12 @@ jobs:
         run: |
           set -euo pipefail
           sudo useradd --no-create-home --shell /usr/sbin/nologin patchpilot-browser
-          sudo install -d -m 0755 /opt/issue2364 /opt/issue2364/target/test
+          sudo install -d -m 0755 /opt/issue2364 /opt/issue2364/target/test /opt/issue2364/target/src/main
           sudo cp -r driver target/extension /opt/issue2364/
           sudo mv /opt/issue2364/extension /opt/issue2364/target/
           sudo cp -r "$RUNNER_TEMP/issue2364-browsers" /opt/issue2364/browsers
           sudo cp target/test/patchpilot-activity-* /opt/issue2364/target/test/
+          sudo cp target/src/main/activity-settlement.ts /opt/issue2364/target/src/main/
           sudo install -m 0644 controller/scripts/issue2364_fake_clock.cjs controller/scripts/issue2364-mv3-smoke.cjs controller/scripts/issue2364-linux-crashpad.cjs controller/scripts/issue2364-fixture-diagnostic.cjs /opt/issue2364/
           sudo install -m 0755 "$(command -v node)" /opt/issue2364/node
           sudo install -d -m 0700 -o patchpilot-browser /opt/issue2364/output
@@ -89,6 +93,25 @@ jobs:
           set -o pipefail
           "$RUNNER_TEMP/issue2364-run" --test target/test/patchpilot-activity-gate.test.cjs target/test/patchpilot-activity-lifecycle.test.mjs 2>&1 | tee evidence/focused.log
           "$RUNNER_TEMP/issue2364-run" --require /opt/issue2364/issue2364-linux-crashpad.cjs issue2364-fixture-diagnostic.cjs /opt/issue2364/output/browser 2>&1 | tee evidence/run.log
+      - name: Install locked Bridge test dependencies
+        if: always() && hashFiles('target/package-lock.json') != ''
+        working-directory: target
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run isolated Bridge HTTP regression suite
+        if: always() && hashFiles('target/node_modules/vitest/vitest.mjs') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f evidence/applied.diff
+          echo '1cbf903159ba609f4f84f43c6c1e89032fd37e8ffd961943fde2360f3009fc36  evidence/applied.diff' | sha256sum -c
+          sudo ip -n issue2364 -o link show | tee evidence/bridge-network.log
+          test "$(sudo ip -n issue2364 -o link show | wc -l)" = 1
+          test -z "$(sudo ip -n issue2364 route show default)"
+          sudo install -d -m 0700 -o patchpilot-browser /opt/issue2364/bridge-source
+          tar -C target --exclude=.git -cf - . | sudo tar -C /opt/issue2364/bridge-source -xf -
+          sudo chown -R patchpilot-browser:patchpilot-browser /opt/issue2364/bridge-source
+          cd /opt/issue2364/bridge-source
+          timeout -k 10s 360s sudo ip netns exec issue2364 setpriv --reuid=patchpilot-browser --regid=patchpilot-browser --clear-groups --no-new-privs +            env -i PATH=/usr/bin:/bin HOME=/opt/issue2364/output /opt/issue2364/node node_modules/vitest/vitest.mjs run +            test/bridge.test.ts test/bridge-port-lifecycle.test.ts --maxWorkers=1 2>&1 | tee "$GITHUB_WORKSPACE/evidence/bridge-regression.log"
       - name: Collect browser result
         if: always()
         run: |
@@ -98,7 +121,7 @@ jobs:
           if test -d target/.git; then
             git -C target diff --cached --binary --no-ext-diff --abbrev=8 > evidence/after.diff
             sha256sum evidence/after.diff > evidence/after-sha256.txt
-            echo 'dd9909a5dad3d7d1ab90f96f1fbec3f7016ccc543f834315b8c589837f773466  evidence/after.diff' | sha256sum -c
+            echo '1cbf903159ba609f4f84f43c6c1e89032fd37e8ffd961943fde2360f3009fc36  evidence/after.diff' | sha256sum -c
           fi
       - name: Upload results
         if: always()
@@ -112,6 +135,8 @@ jobs:
             evidence/blank-profile.log
             evidence/mv3-smoke.log
             evidence/focused.log
+            evidence/bridge-regression.log
+            evidence/bridge-network.log
             evidence/browser-result.json
             evidence/after.diff
             evidence/after-sha256.txt

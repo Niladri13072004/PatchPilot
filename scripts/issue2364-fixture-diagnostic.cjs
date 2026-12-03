@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const http = require('node:http');
 const path = require('node:path');
 const { chromium } = require(process.env.PATCHPILOT_PLAYWRIGHT);
+const { createActivitySettlementLedger } = require('/opt/issue2364/target/src/main/activity-settlement.ts');
 const A = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const B = '11111111-2222-3333-4444-555555555555';
 const NO_WORD = {};
@@ -70,28 +71,55 @@ async function main() {
       });
     };
   `);
-  let activity = NO_WORD, pending = null, activityCount = 0;
-  const bridge = http.createServer((request, response) => {
+  let activity = NO_WORD, pending = null, activityCount = 0, corruptProof = false;
+  const ledger = createActivitySettlementLedger();
+  const bridge = http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
     console.log(JSON.stringify({ts:Date.now(),event:'bridge_request',path:url.pathname}));
-    const answer = data => {
-      response.writeHead(200, { 'Content-Type': 'application/json' });
+    const answer = (data, status = 200) => {
+      response.writeHead(status, { 'Content-Type': 'application/json' });
       response.end(JSON.stringify(data));
     };
-    if (url.pathname === '/hello') return answer({ app: 'chat-on-steroids', bridge: 15, paired: true });
+    if (url.pathname === '/hello') return answer({ app: 'chat-on-steroids', bridge: 15, paired: true,
+      activitySettlement: ledger.instance });
     if (url.pathname === '/pair') return answer({ token: 'integration-fixture-only' });
+    if (url.pathname === '/activity/settlement') {
+      if (request.headers.authorization !== 'Bearer integration-fixture-only')
+        return answer({error:'unauthorised'}, 401);
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const query = JSON.parse(Buffer.concat(chunks));
+      const proof = ledger.proof(query);
+      console.log(JSON.stringify({ts:Date.now(),event:'desktop_proof',operationId:query.operationId,
+        outcome:proof?.outcome,corruptProof}));
+      return proof ? answer(corruptProof ? {...proof, mac:'0'.repeat(64)} : proof) :
+        answer({error:'activity_settlement_unavailable'}, 409);
+    }
     if (url.pathname !== '/activity') return answer({});
+    const operation = ledger.admit(request.headers['x-activity-operation'] || '',
+      url.searchParams.get('conversationId'), url.searchParams.get('goalClient'));
+    if (!operation) return answer({error:'activity_operation_unavailable'}, 409);
     activityCount++; console.log(JSON.stringify({ts:Date.now(),event:'bridge_activity',activityCount,path:url.pathname}));
     if (activity === 'failed') {
-      response.writeHead(503, { 'Content-Type': 'application/json' });
+      operation.settle('FAILED');
+      response.writeHead(503, { 'Content-Type': 'application/json', 'x-activity-settled': operation.operationId });
       return response.end('{"error":"fixture failure"}');
     }
     if (activity === 'pending') {
-      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.writeHead(200, { 'Content-Type': 'application/json', 'x-activity-settled': operation.operationId });
       response.flushHeaders();
-      pending = response;
+      pending = {
+        operationId: operation.operationId,
+        end(body) {
+          operation.settle('COMPLETED');
+          console.log(JSON.stringify({ts:Date.now(),event:'desktop_terminal',operationId:operation.operationId}));
+          response.end(body);
+        }
+      };
       return;
     }
+    operation.settle('COMPLETED');
+    response.setHeader('x-activity-settled', operation.operationId);
     return answer({ stream: [], entries: [], ...activity });
   });
   await new Promise((resolve, reject) => bridge.once('error', reject).listen(8765, '127.0.0.1', resolve));
@@ -318,6 +346,10 @@ async function main() {
         const denied = await command(other, 'ipc', message);
         console.log(JSON.stringify({ts:Date.now(),event:'alternate_sender_cancel',operationId:reservation.operationId,reply:denied}));
         assert.equal(denied.error, 'activity_cancellation_mismatch');
+        const deniedRecovery = await command(other, 'ipc', {...message, type:'activity_reconcile'});
+        assert.equal(deniedRecovery.error, 'activity_unknown_blocked');
+        console.log(JSON.stringify({ts:Date.now(),event:'alternate_sender_reconcile',
+          operationId:reservation.operationId,reply:deniedRecovery}));
         const ack = await command(page, 'ipc', message);
         assert.deepEqual(ack, {ok:true,state:'SETTLED',operationId:reservation.operationId,cancellationId:message.cancellationId});
         return {differentSenderRejected: true, ownerCancellation: ack.state, operationId: reservation.operationId};
@@ -326,73 +358,85 @@ async function main() {
       }
     });
     await check('MV3 restart cannot reopen a tab with unresolved activity', async page => {
+      const identity = {conversationId: A, navigationEpoch: 0, activityEpoch: 0};
+      const ipc = (type, fields = {}) => command(page, 'ipc', {type, ...identity, ...fields});
+      const reservation = await ipc('activity_reserve');
+      assert.equal(reservation.ok, true);
+      const operationId = reservation.operationId;
       activity = 'pending';
       pending = null;
-      const original = command(page, 'pull').catch(() => undefined);
+      const original = ipc('activity', {operationId});
       await until('pending_bridge_response', () => pending);
-      const cdp = await context.newCDPSession(page);
+      const desktop = pending;
+      assert.equal(desktop.operationId, operationId);
+      const ack = await ipc('activity_cancel', {operationId, cancellationId:'aaaaaaaa-4444-4444-4444-444444444444'});
+      assert.equal(ack.state, 'UNKNOWN');
+      assert.equal(ack.ok, false);
+      assert.equal((await original).state, 'UNKNOWN');
+
+      const before = await worker.evaluate(async () => {
+        globalThis.patchpilotRuntimeNonce = crypto.randomUUID();
+        const [tab] = await chrome.tabs.query({active:true,lastFocusedWindow:true});
+        const key = 'activityOperation:' + tab.id;
+        const marker = (await chrome.storage.session.get(key))[key];
+        return {tab:tab.id, operationId:marker?.operationId, nonce:globalThis.patchpilotRuntimeNonce};
+      });
+      assert.equal(before.operationId, operationId);
+      console.log(JSON.stringify({ts:Date.now(),event:'worker_before_stop',...before}));
+      const internals = await context.newPage();
       try {
-        const { targetInfos } = await cdp.send('Target.getTargets');
-        const liveWorker = targetInfos.find(target => target.type === 'service_worker' && target.url === worker.url());
-        assert.ok(liveWorker, 'Chrome did not expose the MV3 worker target');
-        console.log(JSON.stringify({ts:Date.now(),event:'worker_before_stop',targetId:liveWorker.targetId}));
-        const before = await worker.evaluate(async () => {
-          const [tab] = await chrome.tabs.query({active:true,lastFocusedWindow:true});
-          const key = 'activityOperation:' + tab.id;
-          return {tab:tab.id,marker:(await chrome.storage.session.get(key))[key]};
+        await internals.goto('chrome://serviceworker-internals/', {waitUntil:'domcontentloaded'});
+        const extensionId = new URL(worker.url()).hostname;
+        const entry = internals.locator('.serviceworker-registration').filter({hasText: extensionId});
+        await entry.waitFor({timeout:10000});
+        const running = entry.locator('.serviceworker-running-status .value');
+        await entry.getByRole('button', {name:'Stop', exact:true}).click({timeout:10000});
+        await until('chrome_reports_worker_stopped', async () => {
+          const status = await running.textContent({timeout:1000}).catch(() => null);
+          console.log(JSON.stringify({ts:Date.now(),event:'chrome_worker_status',operationId,status}));
+          return status?.trim().toUpperCase() === 'STOPPED';
         });
-        console.log(JSON.stringify({ts:Date.now(),event:'worker_marker_before',...before}));
-        assert.ok(before.marker?.operationId, 'worker must persist an active operation marker');
-        const stopped = new Promise(resolve => worker.once('close', resolve));
-        const destroyedTargets = new Set();
-        cdp.on('Target.targetDestroyed', event => {
-          destroyedTargets.add(event.targetId);
-          console.log(JSON.stringify({ts:Date.now(),event:'target_destroyed',targetId:event.targetId}));
-        });
-        cdp.on('Target.targetCreated', event => {
-          if (event.targetInfo.type === 'service_worker')
-            console.log(JSON.stringify({ts:Date.now(),event:'target_created',targetId:event.targetInfo.targetId,url:event.targetInfo.url}));
-        });
-        await cdp.send('Target.setDiscoverTargets', {discover:true});
-        const internals = await context.newPage();
-        try {
-          await internals.goto('chrome://serviceworker-internals/', {waitUntil:'domcontentloaded'});
-          const extensionId = new URL(worker.url()).hostname;
-          const entry = internals.locator('.serviceworker-registration').filter({hasText: extensionId});
-          await entry.waitFor({timeout:10000});
-          const stop = entry.getByRole('button', {name:'Stop', exact:true});
-          await stop.click({timeout:10000});
-        } finally {
-          await internals.close();
-        }
-        const closed = await Promise.race([stopped.then(() => true), delay(5000).then(() => false)]);
-        const { targetInfos: afterTargets } = await cdp.send('Target.getTargets');
-        const absent = !afterTargets.some(target => target.targetId === liveWorker.targetId);
-        console.log(JSON.stringify({ts:Date.now(),event:'worker_stop_observed',closed,absent,
-          destroyed:destroyedTargets.has(liveWorker.targetId),remaining:afterTargets.filter(target => target.type === 'service_worker')}));
-        assert.ok(destroyedTargets.has(liveWorker.targetId) && absent,
-          'Chrome must report the original worker target destroyed and absent before recovery');
-      } finally { await cdp.detach(); }
-      const count = activityCount;
-      const reply = await command(page, 'ipc', {
-        type: 'activity_reserve', conversationId: A, navigationEpoch: 0, activityEpoch: 0
-      });
-      console.log(JSON.stringify({ts:Date.now(),event:'worker_recovery_reply',reply,activityCount,count}));
-      assert.equal(reply.error, 'activity_unknown_blocked');
-      const restarted = await context.waitForEvent('serviceworker', { timeout: 10000 }).catch(() =>
-        context.serviceWorkers().find(current => current.url() === worker.url() && current !== worker));
-      assert.ok(restarted && restarted !== worker, 'a different MV3 worker instance must be observed');
-      const marker = await restarted.evaluate(async () => {
-        const all = await chrome.storage.session.get(null);
-        return Object.entries(all).filter(([key]) => key.startsWith('activityOperation:'));
-      });
-      console.log(JSON.stringify({ts:Date.now(),event:'worker_restart_observed',url:restarted.url(),markers:marker}));
-      assert.ok(marker.some(([, value]) => value?.operationId), 'unresolved marker must survive worker restart');
-      assert.equal(activityCount, count);
-      await command(page, 'clock', 30001);
-      // The old content guard may remain pending. Keep the attached catch until page teardown.
-      void original;
-      return { workerTerminated: true, pollingBlocked: true };
+        await page.bringToFront();
+        const count = activityCount;
+        const reply = await ipc('activity_reserve');
+        assert.equal(reply.error, 'activity_unknown_blocked');
+        assert.equal(activityCount, count);
+        const restarted = context.serviceWorkers().find(current => current.url() === worker.url()) ??
+          await context.waitForEvent('serviceworker', {timeout:10000});
+        const after = await restarted.evaluate(async ({tab, oldNonce}) => {
+          const hadOldGlobal = globalThis.patchpilotRuntimeNonce === oldNonce;
+          globalThis.patchpilotRuntimeNonce ??= crypto.randomUUID();
+          const key = 'activityOperation:' + tab;
+          const marker = (await chrome.storage.session.get(key))[key];
+          return {hadOldGlobal, nonce:globalThis.patchpilotRuntimeNonce, operationId:marker?.operationId};
+        }, {tab:before.tab, oldNonce:before.nonce});
+        assert.equal(after.hadOldGlobal, false);
+        assert.notEqual(after.nonce, before.nonce);
+        assert.equal(after.operationId, operationId);
+        console.log(JSON.stringify({ts:Date.now(),event:'worker_restart_observed',...after,reply}));
+
+        desktop.end(JSON.stringify({ ...ACTIVE, stream: [], entries: [] }));
+        corruptProof = true;
+        assert.equal((await ipc('activity_reconcile', {operationId})).error, 'activity_unknown_blocked');
+        assert.equal((await ipc('activity_reserve')).error, 'activity_unknown_blocked');
+        assert.equal(activityCount, count);
+        corruptProof = false;
+        const settled = await ipc('activity_reconcile', {operationId});
+        assert.deepEqual(settled, {ok:true, state:'SETTLED', operationId});
+        assert.deepEqual(await ipc('activity_reconcile', {operationId}), settled);
+        await recover(page, 6000, 0);
+        activity = NO_WORD;
+        const next = await ipc('activity_reserve');
+        assert.equal(next.ok, true);
+        assert.notEqual(next.operationId, operationId);
+        assert.equal((await ipc('activity', {operationId:next.operationId})).state, 'SETTLED');
+        assert.equal(activityCount, count + 1);
+        console.log(JSON.stringify({ts:Date.now(),event:'worker_reconciled',operationId,next:next.operationId}));
+        return {workerTerminated:true, newRuntime:true, pollingBlocked:true, forgedProofRejected:true, settlementRecovered:true};
+      } finally {
+        corruptProof = false;
+        await internals.close();
+      }
     });
     const report = { browserVersion, base: '7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec', cases };
     await fs.writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2));

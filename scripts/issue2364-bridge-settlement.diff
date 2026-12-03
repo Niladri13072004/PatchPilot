@@ -1,0 +1,1452 @@
+diff --git a/extension/activity-lifecycle.mjs b/extension/activity-lifecycle.mjs
+new file mode 100644
+index 00000000..d723bb5e
+--- /dev/null
++++ b/extension/activity-lifecycle.mjs
+@@ -0,0 +1,149 @@
++// The service worker owns admission. A transport error does not prove settlement.
++export function createActivityLifecycle({ readMarker, writeMarker, clearMarker, readReceipt, settleMarker, fetchProof,
++  id = () => crypto.randomUUID(), now = () => Date.now() }) {
++  const operations = new Map();
++  const failed = error => ({ ok: false, error });
++
++  function owned(identity, operationId) {
++    const op = operations.get(identity.tab);
++    return op?.id === operationId && op.documentId === identity.documentId &&
++      op.epoch === identity.epoch && op.conversation === identity.conversation ? op : null;
++  }
++
++  function matches(marker, identity, operationId) {
++    return marker && marker.operationId === operationId && marker.tab === identity.tab &&
++      marker.documentId === identity.documentId && marker.conversation === identity.conversation &&
++      marker.epoch === identity.epoch;
++  }
++
++  async function reconcileMarker(marker) {
++    if (!marker.proofKey || !Number.isSafeInteger(marker.issuedAt) ||
++        !Object.hasOwn(marker, 'browserNavigation')) return false;
++    const challenge = crypto.randomUUID();
++    const proof = await fetchProof({ ...marker, challenge });
++    if (proof?.challenge !== challenge || !['COMPLETED', 'FAILED'].includes(proof.outcome) ||
++        typeof proof.mac !== 'string' || !/^[0-9a-f]{64}$/.test(proof.mac)) return false;
++    const encoder = new TextEncoder();
++    const key = await crypto.subtle.importKey('raw', encoder.encode(marker.proofKey),
++      { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
++    const payload = encoder.encode(JSON.stringify(['activity-settlement-v1', marker.operationId, marker.tab,
++      marker.documentId, marker.conversation, marker.epoch, marker.browserNavigation, marker.issuedAt,
++      challenge, proof.outcome]));
++    const mac = Uint8Array.from(proof.mac.match(/../g), byte => Number.parseInt(byte, 16));
++    if (!(await crypto.subtle.verify('HMAC', key, mac, payload))) return false;
++    // Per-tab admission stays locked for this entire read, proof and storage transaction.
++    const latest = await readMarker(marker.tab);
++    if (!matches(latest, marker, marker.operationId) || latest.proofKey !== marker.proofKey ||
++        latest.issuedAt !== marker.issuedAt || latest.browserNavigation !== marker.browserNavigation) return false;
++    await settleMarker(marker);
++    return true;
++  }
++
++  async function reconcile(identity, operationId) {
++    const existing = operations.get(identity.tab);
++    if (existing && existing.state !== 'UNKNOWN') return failed('activity_busy');
++    const lock = { state: 'RECONCILING' };
++    operations.set(identity.tab, lock);
++    try {
++      const marker = await readMarker(identity.tab);
++      if (matches(marker, identity, operationId) && await reconcileMarker(marker)) {
++        return { ok: true, operationId, state: 'SETTLED' };
++      }
++      if (matches(await readReceipt(identity.tab), identity, operationId)) {
++        return { ok: true, operationId, state: 'SETTLED' };
++      }
++      return failed('activity_unknown_blocked');
++    } catch {
++      return failed('activity_unknown_blocked');
++    } finally {
++      operations.delete(identity.tab);
++    }
++  }
++
++  async function reserve(identity, current) {
++    const existing = operations.get(identity.tab);
++    if (existing && existing.state !== 'UNKNOWN' &&
++        (existing.state !== 'RESERVED' || existing.expiresAt > now())) return failed('activity_busy');
++    const op = { ...identity, id: id(), state: 'RESERVED', expiresAt: Infinity };
++    operations.set(identity.tab, op);
++    try {
++      const marker = await readMarker(identity.tab);
++      if (!current()) return failed('stale_navigation');
++      if (marker && (marker.tab !== identity.tab || !(await reconcileMarker(marker)))) {
++        return failed('activity_unknown_blocked');
++      }
++      if (!current()) return failed('stale_navigation');
++      op.expiresAt = now() + 10_000;
++      return { ok: true, operationId: op.id };
++    } catch {
++      return failed('activity_storage_unavailable');
++    } finally {
++      if (op.expiresAt === Infinity) operations.delete(identity.tab);
++    }
++  }
++
++  async function run(identity, operationId, execute) {
++    const op = owned(identity, operationId);
++    if (!op || op.state !== 'RESERVED') return failed('activity_reservation_invalid');
++    if (op.expiresAt <= now()) {
++      operations.delete(identity.tab);
++      return { ...failed('activity_reservation_expired'), operationId, state: 'SETTLED' };
++    }
++    op.state = 'RUNNING';
++    op.controller = new AbortController();
++    let settle;
++    op.terminal = new Promise(resolve => { settle = resolve; });
++    let pendingDesktop = false;
++    const marker = {
++      operationId, tab: identity.tab, documentId: identity.documentId, conversation: identity.conversation,
++      epoch: identity.epoch, browserNavigation: op.browserNavigation ?? null,
++      issuedAt: now(), proofKey: crypto.randomUUID()
++    };
++    const request = {
++      marker,
++      signal: op.controller.signal,
++      dispatched() { pendingDesktop = true; },
++      received() { pendingDesktop = false; }
++    };
++    let result = failed('activity_failed');
++    try {
++      await writeMarker(identity.tab, marker);
++      if (!request.signal.aborted) result = await execute(request, op);
++    } catch {
++      // An exception can leave the desktop processing a dispatched request.
++    }
++    if (!pendingDesktop) {
++      try {
++        if (settleMarker) await settleMarker(marker);
++        else await clearMarker(identity.tab);
++        op.state = 'SETTLED';
++      } catch {
++        op.state = 'UNKNOWN';
++      }
++    } else {
++      op.state = 'UNKNOWN';
++    }
++    if (op.state === 'SETTLED') operations.delete(identity.tab);
++    const terminal = { ...result, operationId, state: op.state };
++    settle(terminal);
++    return terminal;
++  }
++
++  async function cancel(identity, operationId, cancellationId) {
++    const op = owned(identity, operationId);
++    if (!op) return failed('activity_cancellation_mismatch');
++    if (op.state === 'RESERVED' && op.expiresAt !== Infinity) {
++      operations.delete(identity.tab);
++      return { ok: true, state: 'SETTLED', operationId, cancellationId };
++    }
++    if (op.state !== 'RUNNING') return failed('activity_cancellation_unavailable');
++    op.state = 'CANCELLING';
++    op.controller.abort();
++    const terminal = await op.terminal;
++    if (terminal.ok) return failed('activity_result_pending');
++    // The original reply owns any useful data. This reply proves only settlement.
++    return { ok: terminal.state === 'SETTLED', state: terminal.state, operationId, cancellationId };
++  }
++
++  return { reserve, run, cancel, reconcile };
++}
+diff --git a/extension/background.js b/extension/background.js
+index e3617ad2..c9f349da 100644
+--- a/extension/background.js
++++ b/extension/background.js
+@@ -22,6 +22,7 @@
+ 
+ import { createBrowserControl } from './browser-control.js';
+ import { createActiveTabs } from './active-tabs.js';
++import { createActivityLifecycle } from './activity-lifecycle.mjs';
+ // Side-effect import: CLF_I18N serves catalogs to content scripts, which cannot read them.
+ import './i18n.js';
+ 
+@@ -155,6 +156,7 @@ let pairingError = null;
+  * request re-checks immediately, so nothing is lost by believing a recent answer.
+  */
+ let portCheckedAt = 0;
++let activitySettlementInstance = null;
+ let portCompatible = null;
+ let appVersion = null;
+ let appProtocol = null;
+@@ -1027,7 +1029,7 @@ async function deliverConversationJournal(conversationId) {
+ 
+ // -------------------------------------------------------------------- transport
+ 
+-async function fetchBounded(url, init = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
++async function fetchBounded(url, init = {}, timeoutMs = REQUEST_TIMEOUT_MS, consume = response => response) {
+   const controller = new AbortController();
+   const external = init.signal;
+   const abort = () => controller.abort();
+@@ -1038,7 +1040,7 @@ async function fetchBounded(url, init = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+   // used to put on screen in place of anything a reader could act on.
+   const timer = setTimeout(() => controller.abort(new Error(TIMED_OUT)), timeoutMs);
+   try {
+-    return await fetch(url, { ...init, signal: controller.signal });
++    return await consume(await fetch(url, { ...init, signal: controller.signal }));
+   } finally {
+     clearTimeout(timer);
+     if (external && typeof external.removeEventListener === 'function') external.removeEventListener('abort', abort);
+@@ -1174,7 +1176,7 @@ function discover(force = false) {
+ async function discoverNow(force) {
+   await load();
+   if (port !== null && !force) {
+-    if (Date.now() - portCheckedAt < PORT_TRUST_MS) return { port, paired: token !== null, compatible: portCompatible !== false, version: appVersion, bridge: appProtocol };
++    if (Date.now() - portCheckedAt < PORT_TRUST_MS) return { port, paired: token !== null, compatible: portCompatible !== false, version: appVersion, bridge: appProtocol, activitySettlementInstance };
+     const body = await hello(port);
+     if (body) {
+       if (body.disconnected === true) await latchAppDisconnect();
+@@ -1182,7 +1184,8 @@ async function discoverNow(force) {
+       portCompatible = body.compatible !== false && body.bridge === BRIDGE_PROTOCOL;
+       appVersion = typeof body.version === 'string' ? body.version : null;
+       appProtocol = Number.isFinite(Number(body.bridge)) ? Number(body.bridge) : null;
+-      return { port, paired: body.paired === true, compatible: portCompatible, version: appVersion, bridge: appProtocol };
++      activitySettlementInstance = typeof body.activitySettlement === 'string' ? body.activitySettlement : null;
++      return { port, paired: body.paired === true, compatible: portCompatible, version: appVersion, bridge: appProtocol, activitySettlementInstance };
+     }
+   }
+   for (const candidate of PORTS) {
+@@ -1195,7 +1198,8 @@ async function discoverNow(force) {
+       appVersion = typeof body.version === 'string' ? body.version : null;
+       appProtocol = Number.isFinite(Number(body.bridge)) ? Number(body.bridge) : null;
+       await persist();
+-      return { port: candidate, paired: body.paired === true, compatible: portCompatible, version: appVersion, bridge: appProtocol };
++      activitySettlementInstance = typeof body.activitySettlement === 'string' ? body.activitySettlement : null;
++      return { port: candidate, paired: body.paired === true, compatible: portCompatible, version: appVersion, bridge: appProtocol, activitySettlementInstance };
+     }
+   }
+   port = null;
+@@ -1203,6 +1207,7 @@ async function discoverNow(force) {
+   portCompatible = null;
+   appVersion = null;
+   appProtocol = null;
++  activitySettlementInstance = null;
+   await persist();
+   return null;
+ }
+@@ -1245,9 +1250,12 @@ async function call(path, init = {}, retried = false) {
+     const got = await provision();
+     if (!got.ok) return { ok: false, status: 401, error: got.error || 'not_paired' };
+   }
+-  const { timeoutMs = REQUEST_TIMEOUT_MS, isCurrent, ...rest } = init;
++  const { timeoutMs = REQUEST_TIMEOUT_MS, isCurrent, activityRequest, ...rest } = init;
++  const tracked = activityRequest && found.activitySettlementInstance;
+   if (isCurrent && !isCurrent()) return { ok: false, status: 0, error: 'stale_document' };
+   try {
++    if (activityRequest?.signal.aborted) return { ok: false, error: 'activity_cancelled' };
++    activityRequest?.dispatched();
+     const response = await fetchBounded(
+       `http://127.0.0.1:${found.port}${path}`,
+       {
+@@ -1256,12 +1264,24 @@ async function call(path, init = {}, retried = false) {
+         headers: {
+           ...(init.body ? { 'content-type': 'application/json' } : {}),
+           ...versionHeaders(),
++          ...(tracked ? { 'x-activity-operation': JSON.stringify({
++            ...activityRequest.marker, instance: found.activitySettlementInstance
++          }) } : {}),
+           authorization: `Bearer ${token}`
+         }
+       },
+-      timeoutMs
++      timeoutMs,
++      activityRequest ? async response => {
++        const body = await response.text();
++        if (!tracked || response.headers.get('x-activity-settled') === activityRequest.marker.operationId) {
++          activityRequest.received();
++        }
++        let data;
++        try { data = JSON.parse(body); } catch { data = {}; }
++        return { ok: response.ok, status: response.status, activityBody: data };
++      } : undefined
+     );
+-    const data = await response.json().catch(() => ({}));
++    const data = activityRequest ? response.activityBody : await response.json().catch(() => ({}));
+     if (response.status === 401) {
+       if (data && data.error === 'browser_disconnected') {
+         await latchAppDisconnect();
+@@ -1284,6 +1304,7 @@ async function call(path, init = {}, retried = false) {
+     return { ok: response.ok, status: response.status, data };
+   } catch (err) {
+     const detail = String(err && err.message ? err.message : err);
++    if (activityRequest?.signal.aborted) return { ok: false, error: 'activity_cancelled' };
+     // A deadline disproves nothing about where the app is. It answered on this port, and the
+     // request simply outlived the wait — so keep the port, and say so in a way the caller can
+     // act on. Dropping it here made every slow answer cost a rediscovery as well.
+@@ -5125,11 +5146,11 @@ const HANDLERS = {
+       ? { ...result, data: { ...result.data, projectBound: binding.projectBound } }
+       : result;
+   },
+-  async activity(message, _sender, source) {
++  async activity(message, _sender, source, activityRequest, isNavigationCurrent) {
+     await load();
+-    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
++    if (activityRequest.signal.aborted || !isNavigationCurrent()) return { ok: false, error: 'stale_navigation' };
+     await noteTabConversation(source, message.conversationId);
+-    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
++    if (activityRequest.signal.aborted || !isNavigationCurrent()) return { ok: false, error: 'stale_navigation' };
+     // Goal drafts are conversation-scoped in the app but browser writes are tab-scoped. Tell
+     // the app which tab is polling so two tabs showing the same chat cannot both receive and
+     // submit one ready Goal draft.
+@@ -5142,16 +5163,19 @@ const HANDLERS = {
+       (typeof message.generating === 'boolean' ? `&generating=${message.generating ? 1 : 0}` : '') +
+       (typeof message.approval === 'boolean' ? `&approval=${message.approval ? 1 : 0}` : '') +
+       approvalQuery(message);
+-    const result = await call(`/activity${query}`);
+-    if (ownsDocument(source) && result.ok && result.data && await acceptBrowserRevivals(result.data)) {
++    const result = await call(`/activity${query}`, {
++      activityRequest, signal: activityRequest.signal, isCurrent: isNavigationCurrent
++    });
++    if (!isNavigationCurrent()) return { ok: false, error: 'stale_navigation' };
++    if (result.ok && result.data && await acceptBrowserRevivals(result.data) && isNavigationCurrent()) {
+       await recoverDeferredRevivals();
+     }
+     // A fresh chat the app wants opened beside this one. Offered only to the home chat's own
+     // poll, so the window this tab is in is the window its successor is created in.
+-    if (ownsDocument(source) && result.ok && result.data && result.data.placement) {
++    if (isNavigationCurrent() && result.ok && result.data && result.data.placement) {
+       await placeSuccessorChat(result.data.placement, source.tab);
+     }
+-    return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
++    return isNavigationCurrent() ? result : { ok: false, error: 'stale_navigation' };
+   },
+   /** Reads one already-recorded call only for the exact currently bound page document. */
+   async activity_detail(message, _sender, source) {
+@@ -5666,7 +5690,90 @@ function publishCompanionDiagnostics(changed = false) {
+   return work;
+ }
+ 
++const activityMarker = tab => 'activityOperation:' + tab;
++const activityReceipt = tab => 'activitySettlement:' + tab;
++const activityOperations = createActivityLifecycle({
++  readMarker: async tab => (await chrome.storage.session.get(activityMarker(tab)))[activityMarker(tab)],
++  readReceipt: async tab => (await chrome.storage.session.get(activityReceipt(tab)))[activityReceipt(tab)],
++  writeMarker: (tab, marker) => chrome.storage.session.set({ [activityMarker(tab)]: marker }),
++  settleMarker: ({ proofKey: _key, ...receipt }) => chrome.storage.session.set({
++    [activityMarker(receipt.tab)]: null,
++    [activityReceipt(receipt.tab)]: receipt
++  }),
++  fetchProof: async query => {
++    const reply = await call('/activity/settlement', {
++      method: 'POST', body: JSON.stringify(query), timeoutMs: 2000
++    });
++    return reply.ok ? reply.data : null;
++  }
++});
++const activityNavigations = new Map();
++const activityContentEpochs = new Map();
++let nextActivityNavigation = 0;
++function noteActivityNavigation(details) {
++  if (details.frameId !== 0 || !isChatGptUrl(details.url)) return;
++  activityNavigations.set(details.tabId, ++nextActivityNavigation);
++}
++const activityNavigationFilter = {
++  url: ['chatgpt.com', 'chat.openai.com'].map(hostEquals => ({ hostEquals, schemes: ['https'] }))
++};
++chrome.webNavigation?.onCommitted.addListener(noteActivityNavigation, activityNavigationFilter);
++chrome.webNavigation?.onHistoryStateUpdated.addListener(noteActivityNavigation, activityNavigationFilter);
++chrome.tabs.onRemoved.addListener(tab => {
++  activityNavigations.delete(tab);
++  activityContentEpochs.delete(tab);
++});
++
++async function dispatchActivity(message, sender) {
++  const tab = tabId(sender), documentId = senderDocument(sender);
++  const conversation = cleanConversationId(message.conversationId);
++  if (tab === null || !documentId || sender.frameId !== 0 || !isChatGptUrl(sender.url) || !conversation ||
++      !Number.isSafeInteger(message.activityEpoch) || message.activityEpoch < 0) {
++    return { ok: false, error: 'activity_identity_invalid' };
++  }
++  const identity = { tab, documentId, conversation, epoch: message.activityEpoch };
++  if (message.type === 'activity_cancel') {
++    // Cleanup binds to the original sender, without advancing its recorder epoch.
++    if (typeof message.cancellationId !== 'string' || !/^[0-9a-f-]{36}$/.test(message.cancellationId)) {
++      return { ok: false, error: 'activity_cancellation_invalid' };
++    }
++    return activityOperations.cancel(identity, message.operationId, message.cancellationId);
++  }
++  if (message.type === 'activity_reconcile') {
++    await load();
++    if (sender.id !== chrome.runtime.id || !ownsDocument(identity) ||
++        typeof message.operationId !== 'string') return { ok: false, error: 'activity_identity_invalid' };
++    return activityOperations.reconcile(identity, message.operationId);
++  }
++  const browserNavigation = activityNavigations.get(tab);
++  const stillOnDocument = () => ownsDocument(identity) && conversationFromUrl(sender.url) === conversation &&
++    activityNavigations.get(tab) === browserNavigation;
++  if (message.type === 'activity_reserve') {
++    await load();
++    return activityOperations.reserve({ ...identity, browserNavigation }, () => {
++      const previous = activityContentEpochs.get(tab);
++      if (!stillOnDocument() || (previous?.documentId === documentId && previous.epoch > identity.epoch)) return false;
++      activityContentEpochs.set(tab, identity);
++      return true;
++    });
++  }
++  return activityOperations.run(identity, message.operationId, (request, reservation) => serializeTab(tab, async () => {
++    if (request.signal.aborted || !stillOnDocument() || browserNavigation !== reservation.browserNavigation) {
++      return { ok: false, error: 'activity_stale_or_cancelled' };
++    }
++    const source = await authorizeDocument(sender, message);
++    if (!source.ok) return source;
++    const current = () => stillOnDocument() && ownsDocument(source);
++    if (request.signal.aborted || !current()) return { ok: false, error: 'activity_stale_or_cancelled' };
++    return HANDLERS.activity(message, sender, source, request, current);
++  }));
++}
++
+ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
++  if (['activity_reserve', 'activity', 'activity_cancel', 'activity_reconcile'].includes(message?.type)) {
++    dispatchActivity(message, sender).then(sendResponse, () => sendResponse({ ok: false, error: 'activity_unavailable' }));
++    return true;
++  }
+   const handler = message && typeof message.type === 'string' ? HANDLERS[message.type] : null;
+   if (!handler) {
+     sendResponse({ ok: false, error: 'unknown_message' });
+@@ -5688,7 +5795,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+     'usage_observation',
+     'events',
+     'bind',
+-    'activity',
+     'activity_detail',
+     'correlate',
+     'closed',
+diff --git a/extension/content.js b/extension/content.js
+index 2e392226..94e7cab2 100644
+--- a/extension/content.js
++++ b/extension/content.js
+@@ -1198,10 +1198,22 @@
+    * /activity poll as everything else.
+    */
+   let goalConfig = null;
+-  /** The app's word on this chat's Retry (#2076): null from an older app, which keeps the page's own rule. */
++  /** An affirmative activity response scoped to this visit to the conversation. */
+   let appHistoryRetry = null;
+-  /** The chat the app last answered about at all, with or without that word (CodeRabbit on #2080). */
+-  let appHistoryAnsweredFor = null;
++  let activityEpoch = 0;
++  const activityNavigation = window.navigation;
++  const ACTIVITY_PERMISSION_MS = 15_000;
++  const ACTIVITY_CANCEL_MS = 30_000;
++  function invalidateActivityNavigation(event) {
++    if (!event.isTrusted) return;
++    activityEpoch++;
++    appHistoryRetry = null;
++  }
++  if (activityNavigation) listen(activityNavigation, 'currententrychange', invalidateActivityNavigation);
++  listen(window, 'pagehide', invalidateActivityNavigation);
++  listen(window, 'pageshow', event => {
++    if (event.persisted) invalidateActivityNavigation(event);
++  });
+   let goalDraft = null;
+   /**
+    * The generation the goal loop has already acted on.
+@@ -7434,13 +7446,31 @@
+     pulling = true;
+     const forId = conversationId;
+     const forEpoch = epoch;
+-    const current = () => alive && conversationId === forId && epoch === forEpoch;
++    const visit = activityEpoch;
++    const entry = activityNavigation?.currentEntry?.key;
++    const startedAt = Date.now();
++    const started = performance.now();
++    const current = () => alive && conversationId === forId && epoch === forEpoch &&
++      activityEpoch === visit && activityNavigation?.currentEntry?.key === entry && CLF_DOM.conversationId() === forId;
+     const approvalCard = currentApprovalCard();
+     const sentResult = approvalResult;
++    const identity = { conversationId: forId, activityEpoch: visit };
++    appHistoryRetry = null;
++    let operationId, cancellationTimer;
++    let settled = true;
+     try {
+-      const reply = await ask({
++      const reservation = await ask({ type: 'activity_reserve', ...identity }, current);
++      if (!reservation?.ok || typeof reservation.operationId !== 'string') return;
++      operationId = reservation.operationId;
++      if (!current()) {
++        void sendToWorker({ type: 'activity_cancel', ...identity, operationId, cancellationId: crypto.randomUUID() });
++        return;
++      }
++      settled = false;
++      const activity = ask({
+         type: 'activity',
+-        conversationId,
++        ...identity,
++        operationId,
+         since,
+         // Initial/loading state is unknown; only a completed scan or repair can report health.
+         fiber: fiberPresent === null ? undefined : !fiberPresent ? 'absent' : fiberTurns.size === 0 ? 'empty' : 'ok',
+@@ -7452,11 +7482,31 @@
+         approval: Boolean(approvalCard),
+         ...(approvalCard ? { approvalCard: { id: approvalCard.id, lines: approvalCard.lines, allow: approvalCard.allow } } : {}),
+         ...(sentResult ? { approvalResult: sentResult } : {})
++      }, current);
++      const cancellationId = crypto.randomUUID();
++      const cancellation = new Promise(resolve => {
++        cancellationTimer = setTimeout(async () => {
++          const ack = await sendToWorker({ type: 'activity_cancel', ...identity, operationId, cancellationId });
++          if (ack?.ok === true && ack.state === 'SETTLED' && ack.operationId === operationId &&
++              ack.cancellationId === cancellationId) resolve(ack);
++        }, ACTIVITY_CANCEL_MS);
+       });
++      const reply = await Promise.race([activity, cancellation]);
++      settled = reply?.operationId === operationId && reply.state === 'SETTLED';
++      if (!settled) {
++        // Retain the guard while asking the worker for authoritative settlement.
++        while (alive && !settled) {
++          const proof = await Promise.race([cancellation, sendToWorker({
++            type: 'activity_reconcile', ...identity, operationId
++          })]);
++          settled = proof?.ok === true && proof.operationId === operationId && proof.state === 'SETTLED';
++          if (!settled) await new Promise(resolve => setTimeout(resolve, 2000));
++        }
++        return;
++      }
++      if (reply.cancellationId || !current()) return;
++      const stoppedDuringRequest = stopRequestedAt >= startedAt;
+       if (sentResult && reply && reply.ok === true && approvalResult === sentResult) approvalResult = null;
+-      // Any answer for this chat, even a failure, ends the wait for the app's first word on its
+-      // history Retry (#2076): an app that cannot be reached leaves the page's own rule.
+-      if (CLF_DOM.conversationId() === forId) appHistoryAnsweredFor = forId;
+       if (!reply || reply.ok !== true || !reply.data) {
+         // Keep waiting only for failures that can genuinely mean "the local app/worker is
+         // not reachable yet". A structured application refusal is an answer to the identity
+@@ -7654,11 +7704,12 @@
+       // Whether the app still owes this chat work, and its own hold on the chat's history (#2076).
+       // Bound to the chat this reply was asked for, and only while the page still shows it
+       // (CodeRabbit on #2080): a reply for chat A never speaks for chat B.
+-      if (CLF_DOM.conversationId() === forId) {
+-        appHistoryAnsweredFor = forId;
+-        appHistoryRetry = data.historyRetry && typeof data.historyRetry === 'object'
+-          ? { conversationId: forId, wanted: data.historyRetry.wanted !== false,
+-            until: Number.isFinite(data.historyRetry.until) ? data.historyRetry.until : 0, at: Date.now() } : null;
++      const permission = data.historyRetry;
++      const until = permission?.until;
++      if (current() && entry && !stoppedDuringRequest && performance.now() - started < ACTIVITY_PERMISSION_MS &&
++          permission && typeof permission === 'object' && !Array.isArray(permission) &&
++          permission.wanted === true && (until === undefined || (Number.isFinite(until) && until >= 0))) {
++        appHistoryRetry = { conversationId: forId, visit, entry, at: startedAt, until: until ?? 0 };
+       }
+       if (goalConfig) goalDraft = goalConfig.draft || null;
+       const nextBootstrap = data.bootstrap === 'resume' || data.bootstrap === 'worker' ? data.bootstrap : null;
+@@ -7704,9 +7755,12 @@
+       // compaction or Goal side effects below can wait on the page for tens of seconds.
+       armNextActivityPull();
+     } finally {
+-      pulling = false;
+-      if (!recorderHandle.healthy()) activityWakePending = false;
+-      else if (!consumePendingActivityWake()) armNextActivityPull();
++      clearTimeout(cancellationTimer);
++      if (settled) {
++        pulling = false;
++        if (!recorderHandle.healthy()) activityWakePending = false;
++        else if (!consumePendingActivityWake()) armNextActivityPull();
++      }
+     }
+     // Outside the guard, and last: startCompact runs for tens of seconds and polls this
+     // same endpoint while it works, so firing it with `pulling` still set would deadlock
+@@ -13071,9 +13125,6 @@
+   let loadFailureLastPress = 0;
+   /** How long the app's word holds without a newer activity reply. */
+   const APP_HISTORY_RETRY_FRESH_MS = 2 * 60_000;
+-  /** How long a newly shown chat waits for the app's first answer before the page's own rule applies. */
+-  const APP_HISTORY_FIRST_ANSWER_MS = 60_000;
+-  let historyRouteSince = 0;
+   let historyRetryHeldToldAt = 0;
+   /**
+    * ChatGPT's Retry on a history that could not load is pressed only while the app still owes this
+@@ -13082,16 +13133,12 @@
+    */
+   function appAllowsHistoryRetry(route, now) {
+     const word = appHistoryRetry;
+-    // Until the app has answered for this chat once, wait (at most a minute); an app that answers
+-    // without the word is an older one, and the page's own rule applies (CodeRabbit on #2080).
+-    const unanswered = appHistoryAnsweredFor !== route && now - historyRouteSince < APP_HISTORY_FIRST_ANSWER_MS;
+-    const applies = word && word.conversationId === route && now - word.at <= APP_HISTORY_RETRY_FRESH_MS;
+-    const why = unanswered ? 'waiting for the app\'s first answer about this chat'
++    const applies = word && word.conversationId === route && word.visit === activityEpoch &&
++      word.entry === activityNavigation?.currentEntry?.key && word.at <= now && now - word.at <= APP_HISTORY_RETRY_FRESH_MS;
++    const why = !applies ? 'waiting for the app\'s fresh answer about this chat'
+       // A Stop since the app's last word revokes it: a newer answer is needed (CodeRabbit on #2080).
+-      : applies && stopRequestedAt && word.at <= stopRequestedAt ? 'Stop was pressed; waiting for the app\'s next answer'
+-      : !applies ? ''
+-      : word.until > now ? 'the app holds this chat\'s history until its wait ends'
+-      : !word.wanted ? 'this chat has no work waiting, so Retry is left to you' : '';
++      : stopRequestedAt && word.at <= stopRequestedAt ? 'Stop was pressed; waiting for the app\'s next answer'
++      : word.until > now ? 'the app holds this chat\'s history until its wait ends' : '';
+     if (!why) return true;
+     if (now - historyRetryHeldToldAt >= 60_000) {
+       historyRetryHeldToldAt = now;
+@@ -13144,7 +13191,6 @@
+       loadFailureRetries = 0;
+       loadFailureLimited = false;
+       loadFailureLastPress = 0;
+-      historyRouteSince = now;
+       restoreLimitedLoadFailure(route, now);
+     }
+     // The provider has already told this exact history read when it may be tried again.
+diff --git a/extension/manifest.json b/extension/manifest.json
+index 2a94a609..0e9be379 100644
+--- a/extension/manifest.json
++++ b/extension/manifest.json
+@@ -10,6 +10,7 @@
+     "scripting",
+     "alarms",
+     "debugger",
++    "webNavigation",
+     "tabs",
+     "tabGroups"
+   ],
+diff --git a/src/main/activity-settlement.ts b/src/main/activity-settlement.ts
+new file mode 100644
+index 00000000..87456997
+--- /dev/null
++++ b/src/main/activity-settlement.ts
+@@ -0,0 +1,77 @@
++import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
++
++type Binding = {
++  operationId: string;
++  tab: number;
++  documentId: string;
++  conversation: string;
++  epoch: number;
++  browserNavigation: number | null;
++  issuedAt: number;
++};
++type Outcome = 'COMPLETED' | 'FAILED';
++type Entry = { binding: Binding; key: string; outcome?: Outcome; retainedUntil?: number };
++const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
++const freshFor = 60_000;
++const retainFor = 15 * freshFor;
++
++function bindingOf(value: unknown): Binding | null {
++  if (!value || typeof value !== 'object') return null;
++  const { operationId, tab, documentId, conversation, epoch, browserNavigation, issuedAt } = value as Binding;
++  const counter = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
++  if (typeof operationId !== 'string' || !uuid.test(operationId) || !counter(tab) ||
++      typeof documentId !== 'string' || !documentId || documentId.length > 128 ||
++      typeof conversation !== 'string' || !conversation || conversation.length > 128 ||
++      !counter(epoch) || (browserNavigation !== null && !counter(browserNavigation)) || !counter(issuedAt)) return null;
++  return { operationId, tab, documentId, conversation, epoch, browserNavigation, issuedAt };
++}
++
++function fields(b: Binding) {
++  return [b.operationId, b.tab, b.documentId, b.conversation, b.epoch, b.browserNavigation, b.issuedAt];
++}
++
++export function createActivitySettlementLedger(now = Date.now) {
++  const instance = randomUUID();
++  const entries = new Map<string, Entry>();
++
++  function admit(header: string, conversation: string, tab: string) {
++    if (header.length > 1024) return null;
++    let value: Record<string, unknown>;
++    try { value = JSON.parse(header); } catch { return null; }
++    const binding = bindingOf(value);
++    if (!binding || value.instance !== instance || typeof value.proofKey !== 'string' ||
++        !uuid.test(value.proofKey) || binding.conversation !== conversation || String(binding.tab) !== tab) return null;
++    const time = now();
++    if (binding.issuedAt > time + 5000 || binding.issuedAt + freshFor <= time) return null;
++    for (const [id, entry] of entries) {
++      if (entry.retainedUntil !== undefined && entry.retainedUntil <= time) entries.delete(id);
++    }
++    if (entries.has(binding.operationId) || entries.size >= 20_000) return null;
++    const entry: Entry = { binding, key: value.proofKey };
++    entries.set(binding.operationId, entry);
++    return {
++      operationId: binding.operationId,
++      settle(outcome: Outcome) {
++        if (entry.outcome) return;
++        entry.outcome = outcome;
++        entry.retainedUntil = Math.max(now() + retainFor, binding.issuedAt + retainFor);
++      }
++    };
++  }
++
++  function proof(value: unknown) {
++    const binding = bindingOf(value);
++    if (!binding) return null;
++    const { challenge, proofKey } = value as { challenge?: unknown; proofKey?: unknown };
++    if (typeof challenge !== 'string' || !uuid.test(challenge) ||
++        typeof proofKey !== 'string' || !uuid.test(proofKey)) return null;
++    const entry = entries.get(binding.operationId);
++    if (!entry?.outcome || entry.retainedUntil! <= now() ||
++        !timingSafeEqual(Buffer.from(entry.key), Buffer.from(proofKey)) ||
++        JSON.stringify(fields(entry.binding)) !== JSON.stringify(fields(binding))) return null;
++    const payload = JSON.stringify(['activity-settlement-v1', ...fields(binding), challenge, entry.outcome]);
++    return { challenge, outcome: entry.outcome, mac: createHmac('sha256', entry.key).update(payload).digest('hex') };
++  }
++
++  return { instance, admit, proof };
++}
+diff --git a/src/main/bridge.ts b/src/main/bridge.ts
+index a948c1ec..cb718521 100644
+--- a/src/main/bridge.ts
++++ b/src/main/bridge.ts
+@@ -16,6 +16,7 @@ import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
+ import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../shared/user-prompt.js';
+ import { CONVERSATION_DELETED } from '../shared/chat-error.js';
+ import { prepareSessionPrompt } from './session/prompt.js';
++import { createActivitySettlementLedger } from './activity-settlement.js';
+ import { NEW_CHAT, noteAutomaticReply } from './session/automatic-replies.js';
+ import { pendingChatModelRequest, observeChatModels, requestChatModels } from './chat-models.js';
+ import { resumeModelSelection, wakeModelSelection } from './resume-model.js';
+@@ -1720,6 +1721,10 @@ function goalJson(res: http.ServerResponse, status: number, body: unknown, origi
+   json(res, status, body, origin);
+ }
+ 
++const activitySettlement = createActivitySettlementLedger();
++const trackedActivity = new WeakMap<http.ServerResponse, NonNullable<ReturnType<typeof activitySettlement.admit>>>();
++const bridgeCorsHeaders = 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine, x-activity-operation';
++
+ function json(res: http.ServerResponse, status: number, body: unknown, origin: string | null): void {
+   const payload = JSON.stringify(body);
+   const headers: Record<string, string> = {
+@@ -1729,9 +1734,17 @@ function json(res: http.ServerResponse, status: number, body: unknown, origin: s
+   };
+   if (origin) {
+     headers['access-control-allow-origin'] = origin;
+-    headers['access-control-allow-headers'] = 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine';
++    headers['access-control-allow-headers'] = bridgeCorsHeaders;
+     headers['access-control-allow-methods'] = 'GET, POST, OPTIONS';
+   }
++  const operation = trackedActivity.get(res);
++  if (operation) {
++    // All tracked activity work has returned or thrown before the terminal response.
++    operation.settle(status < 400 ? 'COMPLETED' : 'FAILED');
++    trackedActivity.delete(res);
++    headers['x-activity-settled'] = operation.operationId;
++    if (origin) headers['access-control-expose-headers'] = 'x-activity-settled';
++  }
+   res.writeHead(status, headers);
+   res.end(payload);
+ }
+@@ -3257,7 +3270,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
+     if (!origin) return json(res, 403, { error: 'forbidden_origin' }, null);
+     res.writeHead(204, {
+       'access-control-allow-origin': origin,
+-      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine',
++      'access-control-allow-headers': bridgeCorsHeaders,
+       'access-control-allow-methods': 'GET, POST, OPTIONS',
+       // Chrome asks for this before letting an extension reach a loopback address.
+       'access-control-allow-private-network': 'true',
+@@ -3281,6 +3294,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
+         app: 'chat-on-steroids',
+         version: APP_VERSION,
+         bridge: BRIDGE_PROTOCOL,
++        activitySettlement: activitySettlement.instance,
+         // Unknown, not incompatible, for a caller that states no protocol (curl in a bug report).
+         compatible: extensionProtocol(req) === null ? null : protocolCompatible(req),
+         paired: stored !== null && stored !== BROWSER_DISCONNECTED,
+@@ -4358,11 +4372,29 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
+ 
+   // The ordinary activity feed contains only summaries of calls this app made — never the
+   // argument/result previews exposed by the explicit one-call disclosure route above.
++  if (route === '/activity/settlement') {
++    if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' }, origin);
++    let body: unknown;
++    try { body = await readBody(req, 1024); } catch { return json(res, 400, { error: 'bad_request' }, origin); }
++    const proof = activitySettlement.proof(body);
++    return proof
++      ? json(res, 200, proof, origin)
++      : json(res, 409, { error: 'activity_settlement_unavailable' }, origin);
++  }
++
+   if (route === '/activity') {
+     const id = conversationId(url.searchParams.get('conversationId'));
+     const since = Number(url.searchParams.get('since') ?? 0);
+     const goalClient = (url.searchParams.get('goalClient') ?? '').slice(0, 100);
+     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
++    const envelope = req.headers['x-activity-operation'];
++    if (envelope !== undefined) {
++      const operation = req.method === 'GET' && typeof envelope === 'string'
++        ? activitySettlement.admit(envelope, id, goalClient)
++        : null;
++      if (!operation) return json(res, 409, { error: 'activity_operation_unavailable' }, origin);
++      trackedActivity.set(res, operation);
++    }
+     // A page asking about this chat is the one thing that disproves the no-page verdict, and it
+     // is the only thing that lifts it.
+     pagelessChats.delete(id);
+@@ -4391,9 +4423,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
+     const approvalResult = parseApprovalResult(url.searchParams.get('approvalResult'));
+     if (approvalResult && settleApprovalAnswer(id, approvalResult.token, approvalResult.outcome))
+       logInfo(`bridge: ${id} approval card answer ${approvalResult.outcome}`);
+-    if (pageApproval === '1' || pageApproval === '0')
+-      void noteApprovalCard(id, pageApproval === '1', astraSession?.id ?? null, approvalWaitDeps, Date.now(),
++    if (pageApproval === '1' || pageApproval === '0') {
++      const approvalUpdate = noteApprovalCard(id, pageApproval === '1', astraSession?.id ?? null, approvalWaitDeps, Date.now(),
+         pageApproval === '1' ? parseApprovalCard(url.searchParams.get('approvalCard')) : null).catch(() => undefined);
++      if (trackedActivity.has(res)) await approvalUpdate;
++    }
+     // An answer waits here for this chat's page, which presses it only on the same card.
+     const approvalReply = (): { approvalAnswer?: NonNullable<ReturnType<typeof approvalAnswerFor>> } => {
+       const answer = approvalAnswerFor(id);
+diff --git a/test/bridge.test.ts b/test/bridge.test.ts
+index 95a27c50..9b0f6f0a 100644
+--- a/test/bridge.test.ts
++++ b/test/bridge.test.ts
+@@ -9,7 +9,7 @@
+ 
+ import { readFileSync } from 'node:fs';
+ import http from 'node:http';
+-import { randomUUID } from 'node:crypto';
++import { createHmac, randomUUID } from 'node:crypto';
+ import { execFileSync } from 'node:child_process';
+ import { once } from 'node:events';
+ import { WebSocket } from 'ws';
+@@ -292,7 +292,7 @@ interface Reply {
+ function request(
+   method: string,
+   path: string,
+-  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string } = {}
++  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string; activityOperation?: string } = {}
+ ): Promise<Reply> {
+   const url = new URL(path, base);
+   const payload = options.raw ?? (options.body === undefined ? null : JSON.stringify(options.body));
+@@ -307,6 +307,7 @@ function request(
+   if (options.host) headers['x-extension-host'] = options.host;
+   if (options.engine) headers['x-extension-engine'] = options.engine;
+   if (options.userAgent) headers['user-agent'] = options.userAgent;
++  if (options.activityOperation) headers['x-activity-operation'] = options.activityOperation;
+   if (payload !== null) {
+     headers['content-type'] = 'application/json';
+     headers['content-length'] = String(Buffer.byteLength(payload));
+@@ -397,6 +398,34 @@ async function pair(): Promise<string> {
+   return token;
+ }
+ 
++it('serves authenticated terminal activity proof over the real Bridge HTTP route', async () => {
++  await pair();
++  const hello = await request('GET', '/hello');
++  const operationId = randomUUID(), documentId = randomUUID(), conversation = randomUUID();
++  const tab = 23, epoch = 4, browserNavigation = 8, issuedAt = Date.now();
++  const proofKey = randomUUID(), challenge = randomUUID();
++  const binding = { operationId, tab, documentId, conversation, epoch, browserNavigation, issuedAt };
++  const query = { ...binding, proofKey, challenge };
++  const proof = (body: unknown, auth?: string | null) => request('POST', '/activity/settlement', { body, auth });
++  expect((await proof(query, null)).status).toBe(401);
++  expect((await proof(query)).status).toBe(409);
++  const path = `/activity?conversationId=${conversation}&goalClient=${tab}`;
++  const activityOperation = JSON.stringify({ ...binding, proofKey, instance: hello.body.activitySettlement });
++  const reply = await request('GET', path, { activityOperation });
++  expect(reply.status).toBe(200);
++  expect(reply.headers['x-activity-settled']).toBe(operationId);
++  expect((await request('GET', path, { activityOperation })).status).toBe(409);
++  for (const altered of [{ tab: 24 }, { documentId: randomUUID() }, { epoch: 3 }, { browserNavigation: 7 },
++    { conversation: randomUUID() }, { operationId: randomUUID() }, { proofKey: randomUUID() }]) {
++    expect((await proof({ ...query, ...altered })).status).toBe(409);
++  }
++  const payload = JSON.stringify(['activity-settlement-v1', operationId, tab, documentId, conversation, epoch,
++    browserNavigation, issuedAt, challenge, 'COMPLETED']);
++  const terminal = await proof(query);
++  expect(terminal.status).toBe(200);
++  expect(terminal.body).toEqual({ challenge, outcome: 'COMPLETED', mac: createHmac('sha256', proofKey).update(payload).digest('hex') });
++});
++
+ beforeAll(async () => {
+   dir = await makeTempDir('clf-bridge-');
+   initConfigPath(dir);
+diff --git a/test/patchpilot-activity-gate.test.cjs b/test/patchpilot-activity-gate.test.cjs
+new file mode 100644
+index 00000000..2c8ba3ac
+--- /dev/null
++++ b/test/patchpilot-activity-gate.test.cjs
+@@ -0,0 +1,46 @@
++'use strict';
++const assert = require('node:assert/strict');
++const { readFileSync } = require('node:fs');
++const { join } = require('node:path');
++const { runInNewContext } = require('node:vm');
++const { test } = require('node:test');
++const source = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
++
++function extract(name) {
++  const start = source.indexOf('  function ' + name + '(');
++  const end = source.indexOf('\n  }', start);
++  assert.ok(start >= 0 && end > start);
++  return source.slice(start, end + 4);
++}
++
++const logic = extract('appAllowsHistoryRetry') + '\n' + extract('recoverConversationLoad') +
++  '\nrecoverConversationLoad(now);';
++const route = 'conversation', now = 200000;
++const affirmative = {conversationId: route, visit: 1, entry: 'entry', at: now - 100, until: 0};
++const scenarios = [
++  ['fresh idle', null, 0],
++  ['stale idle', null, 0],
++  ['no Bridge reply after timeout', null, 0],
++  ['first Bridge pull failed before timeout', null, 0],
++  ['fresh pending work', affirmative, 1],
++  ['fresh pending work during provider hold', affirmative, 0,
++    { pendingHistoryRateLimit: { conversationId: route, retryAt: now + 1 } }],
++  ['expired affirmative permission', { ...affirmative, at: now - 120001 }, 0],
++  ['stale activity generation with same URL and entry key', affirmative, 0, {activityEpoch: 3}],
++  ['Stop after activity started', affirmative, 0, {stopRequestedAt: now - 50}]
++];
++for (const [name, appHistoryRetry, expected, overrides] of scenarios) {
++  test(name, () => {
++    let actual = 0;
++    runInNewContext(logic, {
++      now, appHistoryRetry, activityEpoch: 1, activityNavigation: {currentEntry: {key: 'entry'}},
++      CLF_DOM: { conversationId: () => route, conversationLoadFailure: () => ({click() { actual++; }}) },
++      APP_HISTORY_RETRY_FRESH_MS: 120000, stopRequestedAt: 0, pendingHistoryRateLimit: null,
++      historyRetryHeldToldAt: now, loadFailureRoute: route, loadFailureSince: now - 5000,
++      loadFailureToldAt: now, loadFailureLastPress: 0, loadFailureRetries: 0, loadFailureLimited: false,
++      loadFailureStored: false, LOAD_FAILURE_SETTLE_MS: 5000, LOAD_FAILURE_BACKOFF_MS: [0, 15000],
++      LOAD_FAILURE_LIMITED_MEMORY_MS: 4500000, ...overrides
++    }, {timeout: 1000});
++    assert.equal(actual, expected);
++  });
++}
+diff --git a/test/patchpilot-activity-integration.cjs b/test/patchpilot-activity-integration.cjs
+new file mode 100644
+index 00000000..928ce006
+--- /dev/null
++++ b/test/patchpilot-activity-integration.cjs
+@@ -0,0 +1,320 @@
++'use strict';
++// Runs with Playwright outside the extension. The browser gets a disposable profile.
++const assert = require('node:assert/strict');
++const fs = require('node:fs/promises');
++const http = require('node:http');
++const path = require('node:path');
++const { chromium } = require(process.env.PATCHPILOT_PLAYWRIGHT);
++const A = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
++const B = '11111111-2222-3333-4444-555555555555';
++const NO_WORD = {};
++const ACTIVE = { historyRetry: { wanted: true } };
++const IDLE = { historyRetry: { wanted: false } };
++const cases = [];
++const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
++const until = async callback => {
++  for (let i = 0; i < 200; i++) {
++    if (await callback()) return;
++    await delay(25);
++  }
++  throw new Error('fixture condition timed out');
++};
++
++async function main() {
++  const output = path.resolve(process.argv[2]);
++  await fs.mkdir(output, { recursive: true });
++  const extension = path.join(output, 'extension');
++  await fs.cp(path.resolve(__dirname, '../extension'), extension, { recursive: true, errorOnExist: true, force: false });
++  const manifestPath = path.join(extension, 'manifest.json');
++  const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
++  manifest.content_scripts[0].js.unshift('patchpilot-probe.js');
++  await fs.writeFile(manifestPath, JSON.stringify(manifest));
++  const clockSource = (await fs.readFile(process.env.PATCHPILOT_CLOCK, 'utf8')).split('module.exports')[0];
++  await fs.writeFile(path.join(extension, 'patchpilot-probe.js'), clockSource + `
++    const probeClock = createClock(Date.now());
++    const probeStart = probeClock.now();
++    Date.now = probeClock.now;
++    Object.defineProperty(performance, 'now', { value: () => probeClock.now() - probeStart });
++    const nativeTimeout = window.setTimeout.bind(window);
++    const nativeClear = window.clearTimeout.bind(window);
++    window.setTimeout = (fn, ms, ...args) =>
++      ms === 30000 ? -probeClock.setTimeout(() => fn(...args), ms) : nativeTimeout(fn, ms, ...args);
++    window.clearTimeout = id => id < 0 ? probeClock.clearTimeout(-id) : nativeClear(id);
++    globalThis.CLF_TEST_HOOK = api => {
++      api.recoverConversationLoad(Date.now());
++      document.documentElement.dataset.probe = 'ready';
++      document.addEventListener('patchpilot-probe', async () => {
++        const root = document.documentElement;
++        const { action, value, seq } = JSON.parse(root.dataset.command);
++        let result;
++        try {
++          if (action === 'pull') result = await api.pullActivity();
++          if (action === 'clock') result = await probeClock.advance(value);
++          if (action === 'recover') result = api.recoverConversationLoad(Date.now());
++          if (action === 'observe') result = api.observe();
++          if (action === 'ipc') result = await chrome.runtime.sendMessage(value);
++        } catch (e) { result = { error: String(e) }; }
++        root.setAttribute('data-result-' + seq, JSON.stringify({ result }));
++      });
++    };
++  `);
++  let activity = NO_WORD, pending = null, activityCount = 0;
++  const bridge = http.createServer((request, response) => {
++    const url = new URL(request.url, 'http://127.0.0.1');
++    const answer = data => {
++      response.writeHead(200, { 'Content-Type': 'application/json' });
++      response.end(JSON.stringify(data));
++    };
++    if (url.pathname === '/hello') return answer({ app: 'chat-on-steroids', bridge: 15, paired: true });
++    if (url.pathname === '/pair') return answer({ token: 'integration-fixture-only' });
++    if (url.pathname !== '/activity') return answer({});
++    activityCount++;
++    if (activity === 'failed') {
++      response.writeHead(503, { 'Content-Type': 'application/json' });
++      return response.end('{"error":"fixture failure"}');
++    }
++    if (activity === 'pending') {
++      response.writeHead(200, { 'Content-Type': 'application/json' });
++      response.flushHeaders();
++      pending = response;
++      return;
++    }
++    return answer({ stream: [], entries: [], ...activity });
++  });
++  await new Promise((resolve, reject) => bridge.once('error', reject).listen(8765, '127.0.0.1', resolve));
++  let context;
++  try {
++    context = await chromium.launchPersistentContext(path.join(output, 'profile'), {
++      channel: 'chromium', headless: true, chromiumSandbox: true,
++      args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension,
++        '--proxy-server=http://127.0.0.1:1', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost',
++        '--disable-background-networking', '--disable-crashpad-for-testing'],
++      ignoreDefaultArgs: ['--disable-back-forward-cache']
++    });
++    await context.route('**/*', route => {
++      const url = new URL(route.request().url());
++      if (url.hostname !== 'chatgpt.com' || !route.request().isNavigationRequest()) return route.abort();
++      return route.fulfill({ contentType: 'text/html', body: '<!doctype html><main>Unable to load conversation <button type="button">Retry</button></main>' });
++    });
++    const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker', { timeout: 10000 });
++    const browserVersion = context.browser()?.version() || await worker.evaluate(() => navigator.userAgent);
++    let serial = 0;
++    async function command(page, action, value) {
++      const seq = ++serial;
++      await page.evaluate(command => {
++        document.documentElement.dataset.command = JSON.stringify(command);
++        document.dispatchEvent(new Event('patchpilot-probe'));
++      }, { action, value, seq });
++      await page.waitForFunction(seq => document.documentElement.hasAttribute('data-result-' + seq), seq, { timeout: 12000 });
++      const data = JSON.parse(await page.locator('html').getAttribute('data-result-' + seq));
++      assert.equal(data.result?.error, undefined);
++      return data.result;
++    }
++    async function tab() {
++      activity = NO_WORD;
++      const page = await context.newPage();
++      const baseline = activityCount;
++      await page.goto('https://chatgpt.com/c/' + A);
++      await page.waitForFunction(() => document.documentElement.dataset.probe === 'ready');
++      await page.locator('button').evaluate(button => button.addEventListener('click', () => {
++        button.dataset.clicks = String(Number(button.dataset.clicks || 0) + 1);
++      }));
++      await until(() => activityCount > baseline);
++      await until(async () => !(await worker.evaluate(async () => {
++        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
++        const key = 'activityOperation:' + tab?.id;
++        return (await chrome.storage.session.get(key))[key];
++      })));
++      return page;
++    }
++    const clicks = async page => Number(await page.locator('button').getAttribute('data-clicks') || 0);
++    async function check(name, run) {
++      let page;
++      try {
++        page = await tab();
++        cases.push({ name, passed: true, observation: await run(page) });
++      } catch (error) {
++        cases.push({ name, passed: false, error: String(error) });
++      } finally { await page?.close(); }
++    }
++    const pull = (page, response) => { activity = response; return command(page, 'pull'); };
++    const status = () => worker.evaluate(async () => {
++      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
++      return chrome.tabs.sendMessage(tab.id, { type: 'clf-page-status' });
++    });
++    async function recover(page, elapsed, expected) {
++      await command(page, 'clock', elapsed);
++      await command(page, 'recover');
++      const actual = await clicks(page);
++      assert.equal(actual, expected);
++      return { expected, actual };
++    }
++    await check('fresh idle', async page => { await pull(page, IDLE); return recover(page, 120000, 0); });
++    await check('stale idle', async page => { await pull(page, IDLE); return recover(page, 120001, 0); });
++    await check('missing permission after timeout', page => recover(page, 60000, 0));
++    await check('failed first pull', async page => {
++      await pull(page, 'failed'); return recover(page, 5000, 0);
++    });
++    await check('fresh positive without until', async page => { await pull(page, ACTIVE); return recover(page, 6000, 1); });
++    await check('positive during provider cooldown', async page => {
++      await pull(page, ACTIVE);
++      await page.evaluate(conversationId => {
++        const observedAt = Date.now();
++        window.postMessage({type: 'cos-history-rate-limit', conversationId, observedAt,
++          retryAt: observedAt + 600000}, location.origin);
++      }, A);
++      return recover(page, 6000, 0);
++    });
++    await check('positive followed by malformed refresh and manual Retry', async page => {
++      await pull(page, ACTIVE);
++      await pull(page, {historyRetry: { wanted: 'true' }});
++      await recover(page, 6000, 0);
++      await page.getByRole('button', {name: 'Retry'}).click();
++      assert.equal(await clicks(page), 1);
++      return { auto: 0, manual: 1 };
++    });
++    await check('positive followed by failed or missing refresh', async page => {
++      await pull(page, ACTIVE);
++      await pull(page, 'failed');
++      await recover(page, 6000, 0);
++      await pull(page, ACTIVE);
++      await pull(page, NO_WORD);
++      return recover(page, 6000, 0);
++    });
++    await check('trusted native Stop while an affirmative response is pending', async page => {
++      activity = 'pending';
++      pending = null;
++      const first = command(page, 'pull');
++      await until(() => pending);
++      await command(page, 'clock', 1);
++      await page.evaluate(() => {
++        const stop = document.createElement('button');
++        stop.dataset.testid = 'stop-button';
++        stop.textContent = 'Stop';
++        stop.addEventListener('click', () => setTimeout(() => stop.remove(), 0));
++        document.body.append(stop);
++      });
++      await page.getByRole('button', {name: 'Stop'}).click();
++      await page.getByRole('button', {name: 'Stop'}).waitFor({ state: 'detached' });
++      pending.end(JSON.stringify({ ...ACTIVE, stream: [], entries: [] }));
++      await first;
++      return recover(page, 6000, 0);
++    });
++    await check('slow body, overlapping pull and late permission', async page => {
++      activity = 'pending';
++      pending = null;
++      const first = command(page, 'pull');
++      await until(() => pending);
++      const count = activityCount;
++      await command(page, 'clock', 15001);
++      await command(page, 'pull');
++      assert.equal(activityCount, count);
++      pending.end(JSON.stringify({ entries: [], stream: [], ...ACTIVE, sessionId: 'late-fixture-session' }));
++      await first;
++      assert.equal((await status()).session, 'late-fixture-session');
++      return recover(page, 1, 0);
++    });
++    await check('A to B to A before next observation', async page => {
++      await pull(page, ACTIVE);
++      await page.evaluate(([a, b]) => {
++        history.pushState({}, '', '/c/' + b);
++        history.pushState({}, '', '/c/' + a);
++      }, [A, B]);
++      return recover(page, 6000, 0);
++    });
++    await check('old pending reply cannot update activity after A to B to A', async page => {
++      activity = 'pending';
++      pending = null;
++      const first = command(page, 'pull');
++      await until(() => pending);
++      await page.evaluate(([a, b]) => {
++        history.pushState({}, '', '/c/' + b);
++        history.pushState({}, '', '/c/' + a);
++      }, [A, B]);
++      pending.end(JSON.stringify({ ...ACTIVE, sessionId: 'old-navigation', stream: [], entries: [] }));
++      await first;
++      assert.notEqual((await status()).session, 'old-navigation');
++      return recover(page, 6000, 0);
++    });
++    await check('browser back and forward revoke an affirmative response', async page => {
++      await pull(page, ACTIVE);
++      await page.evaluate(b => history.pushState({}, '', '/c/' + b), B);
++      await page.goBack();
++      assert.equal(new URL(page.url()).pathname, '/c/' + A);
++      await recover(page, 6000, 0);
++      await page.goForward();
++      assert.equal(new URL(page.url()).pathname, '/c/' + B);
++      return recover(page, 6000, 0);
++    });
++    await check('authenticated cancellation does not release an ambiguous request', async page => {
++      const identity = {conversationId: A, navigationEpoch: 0, activityEpoch: 0};
++      const reservation = await command(page, 'ipc', {type: 'activity_reserve', ...identity});
++      assert.equal(reservation.ok, true);
++      const operationId = reservation.operationId;
++      const cancellationId = 'aaaaaaaa-1111-1111-1111-111111111111';
++      const wrong = await command(page, 'ipc', { type: 'activity_cancel', ...identity,
++        activityEpoch: 1, operationId, cancellationId });
++      assert.equal(wrong.error, 'activity_cancellation_mismatch');
++      activity = 'pending';
++      pending = null;
++      const request = command(page, 'ipc', { type: 'activity', ...identity, operationId });
++      await until(() => pending);
++      const duplicate = await command(page, 'ipc', { type: 'activity', ...identity, operationId });
++      assert.equal(duplicate.ok, false);
++      const ack = await command(page, 'ipc', { type: 'activity_cancel', ...identity, operationId, cancellationId });
++      assert.equal(ack.state, 'UNKNOWN');
++      assert.equal(ack.ok, false);
++      assert.equal((await request).state, 'UNKNOWN');
++      const blocked = await command(page, 'ipc', { type: 'activity_reserve', ...identity });
++      assert.equal(blocked.error, 'activity_unknown_blocked');
++      return { cancellation: ack.state, duplicateRejected: true, pollingBlocked: true };
++    });
++    await check('cancellation before dispatch acknowledges settlement once', async page => {
++      const identity = {conversationId: A, navigationEpoch: 0, activityEpoch: 0};
++      const reservation = await command(page, 'ipc', {type: 'activity_reserve', ...identity});
++      assert.equal(reservation.ok, true);
++      const message = { type: 'activity_cancel', ...identity, operationId: reservation.operationId,
++        cancellationId: 'aaaaaaaa-2222-2222-2222-222222222222' };
++      assert.deepEqual(await command(page, 'ipc', message), {
++        ok: true, state: 'SETTLED', operationId: message.operationId, cancellationId: message.cancellationId
++      });
++      assert.equal((await command(page, 'ipc', message)).ok, false);
++      assert.equal((await command(page, 'ipc', { ...message, type: 'activity' })).ok, false);
++      return { cancellation: 'SETTLED', duplicateRejected: true };
++    });
++    await check('MV3 restart cannot reopen a tab with unresolved activity', async page => {
++      activity = 'pending';
++      pending = null;
++      const original = command(page, 'pull').catch(() => undefined);
++      await until(() => pending);
++      const cdp = await context.newCDPSession(page);
++      try {
++        const { targetInfos } = await cdp.send('Target.getTargets');
++        const liveWorker = targetInfos.find(target => target.type === 'service_worker' && target.url === worker.url());
++        assert.ok(liveWorker, 'Chrome did not expose the MV3 worker target');
++        const stopped = new Promise(resolve => worker.once('close', resolve));
++        assert.equal((await cdp.send('Target.closeTarget', { targetId: liveWorker.targetId })).success, true);
++        assert.equal(await Promise.race([stopped.then(() => true), delay(5000).then(() => false)]), true);
++      } finally { await cdp.detach(); }
++      const count = activityCount;
++      const reply = await command(page, 'ipc', {
++        type: 'activity_reserve', conversationId: A, navigationEpoch: 0, activityEpoch: 0
++      });
++      assert.equal(reply.error, 'activity_unknown_blocked');
++      assert.equal(activityCount, count);
++      await command(page, 'clock', 30001);
++      // The old content guard may remain pending. Keep the attached catch until page teardown.
++      void original;
++      return { workerTerminated: true, pollingBlocked: true };
++    });
++    const report = { browserVersion, base: '7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec', cases };
++    await fs.writeFile(path.join(output, 'result.json'), JSON.stringify(report, null, 2));
++    console.log(JSON.stringify(report));
++    if (cases.some(row => !row.passed)) process.exitCode = 1;
++  } finally {
++    await context?.close();
++    bridge.closeAllConnections();
++    await new Promise(resolve => bridge.close(resolve));
++  }
++}
++main().catch(error => { console.error(error); process.exitCode = 1; });
+diff --git a/test/patchpilot-activity-lifecycle.test.mjs b/test/patchpilot-activity-lifecycle.test.mjs
+new file mode 100644
+index 00000000..a7e2f17c
+--- /dev/null
++++ b/test/patchpilot-activity-lifecycle.test.mjs
+@@ -0,0 +1,214 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { createActivitySettlementLedger } from '../src/main/activity-settlement.ts';
++import { createActivityLifecycle } from '../extension/activity-lifecycle.mjs';
++
++const identity = { tab: 4, documentId: 'document', conversation: 'a', epoch: 1 };
++function deferred() {
++  let resolve;
++  const promise = new Promise(value => { resolve = value; });
++  return { promise, resolve };
++}
++function fixture(markers = new Map(), options = {}) {
++  return { markers, worker: createActivityLifecycle({
++    id: () => 'worker-issued-id',
++    readMarker: async tab => markers.get(tab),
++    writeMarker: async (tab, value) => markers.set(tab, value),
++    clearMarker: async tab => markers.delete(tab),
++    fetchProof: async () => null,
++    ...options
++  }) };
++}
++
++test('cancellation bypasses a running operation and waits for cleanup', async () => {
++  const { worker, markers } = fixture();
++  const { operationId } = await worker.reserve(identity, () => true);
++  const started = deferred(), cleanup = deferred();
++  const run = worker.run(identity, operationId, async ({ signal }) => {
++    started.resolve(signal);
++    await cleanup.promise;
++    return { ok: false };
++  });
++  const signal = await started.promise;
++  assert.equal(markers.has(identity.tab), true);
++  const { proofKey, issuedAt, ...binding } = markers.get(identity.tab);
++  assert.match(proofKey, /^[a-f0-9-]{36}$/);
++  assert.ok(Number.isSafeInteger(issuedAt));
++  assert.deepEqual(binding, {
++    operationId, tab: identity.tab, documentId: identity.documentId,
++    conversation: identity.conversation, epoch: identity.epoch, browserNavigation: null
++  });
++  assert.equal((await worker.run(identity, operationId, () => assert.fail())).ok, false);
++  assert.equal((await worker.cancel({ ...identity, epoch: 2 }, operationId, 'wrong')).ok, false);
++  assert.equal((await worker.cancel({ ...identity, documentId: 'other' }, operationId, 'wrong')).ok, false);
++  assert.equal((await worker.cancel(identity, 'wrong-id', 'wrong')).ok, false);
++  const cancel = worker.cancel(identity, operationId, 'original');
++  assert.equal(signal.aborted, true);
++  assert.equal((await worker.cancel(identity, operationId, 'duplicate')).ok, false);
++  assert.equal((await worker.reserve(identity, () => true)).ok, false);
++  cleanup.resolve();
++  assert.equal((await run).state, 'SETTLED');
++  assert.deepEqual(await cancel, { ok: true, state: 'SETTLED', operationId, cancellationId: 'original' });
++  assert.equal(markers.has(identity.tab), false);
++  assert.equal((await worker.cancel(identity, operationId, 'replay')).ok, false);
++});
++
++test('desktop ledger refuses expired, duplicate and previous-instance dispatches', () => {
++  let time = 100_000;
++  const ledger = createActivitySettlementLedger(() => time);
++  const envelope = { ...identity, operationId: crypto.randomUUID(), proofKey: crypto.randomUUID(),
++    instance: ledger.instance, browserNavigation: 7, issuedAt: time };
++  const request = JSON.stringify(envelope);
++  const proof = { ...envelope, challenge: crypto.randomUUID() };
++  assert.equal(ledger.admit(request, 'a', '5'), null);
++  assert.equal(ledger.admit(request, 'b', '4'), null);
++  const operation = ledger.admit(request, 'a', '4');
++  assert.ok(operation);
++  assert.equal(ledger.proof(proof), null);
++  assert.equal(ledger.admit(request, 'a', '4'), null);
++  operation.settle('FAILED');
++  operation.settle('COMPLETED');
++  assert.equal(ledger.proof(proof).outcome, 'FAILED');
++  assert.equal(ledger.proof({ ...proof, proofKey: crypto.randomUUID() }), null);
++  const restarted = createActivitySettlementLedger(() => time);
++  assert.equal(restarted.admit(request, 'a', '4'), null);
++  assert.equal(restarted.proof(proof), null);
++  time += 16 * 60_000;
++  assert.equal(ledger.proof(proof), null);
++  assert.equal(ledger.admit(request, 'a', '4'), null);
++});
++
++test('reconciliation rejects altered, replayed and foreign proof and fences concurrent admission', async () => {
++  const markers = new Map(), receipts = new Map();
++  const ledger = createActivitySettlementLedger();
++  let mode = 'valid', replay, attempts = 0;
++  const held = deferred(), received = deferred();
++  const options = {
++    id: () => crypto.randomUUID(),
++    readReceipt: async tab => receipts.get(tab),
++    settleMarker: async ({ proofKey, ...receipt }) => {
++      markers.delete(receipt.tab);
++      receipts.set(receipt.tab, receipt);
++    },
++    fetchProof: async query => {
++      attempts++;
++      const proof = ledger.proof(query);
++      if (mode === 'forged') return { ...proof, mac: '0'.repeat(64) };
++      if (mode === 'mismatched') return ledger.proof({ ...query, browserNavigation: 8 });
++      if (mode === 'replay') return replay;
++      if (mode === 'capture') {
++        replay = proof;
++        return { ...proof, outcome: 'UNKNOWN' };
++      }
++      if (mode === 'held') {
++        received.resolve();
++        await held.promise;
++      }
++      return proof;
++    }
++  };
++  const { worker } = fixture(markers, options);
++  const { operationId } = await worker.reserve({ ...identity, browserNavigation: 7 }, () => true);
++  let desktop;
++  await worker.run(identity, operationId, request => {
++    request.dispatched();
++    desktop = ledger.admit(JSON.stringify({ ...request.marker, instance: ledger.instance }), 'a', '4');
++    assert.ok(desktop);
++    return { ok: false };
++  });
++  const restarted = fixture(markers, options).worker;
++  assert.equal((await restarted.reconcile(identity, operationId)).ok, false);
++  const before = attempts;
++  for (const foreign of [{ ...identity, tab: 5 }, { ...identity, documentId: 'other' },
++    { ...identity, conversation: 'b' }, { ...identity, epoch: 2 }]) {
++    assert.equal((await restarted.reconcile(foreign, operationId)).ok, false);
++  }
++  assert.equal(attempts, before);
++  desktop.settle('COMPLETED');
++  for (mode of ['forged', 'mismatched', 'capture', 'replay']) {
++    assert.equal((await restarted.reconcile(identity, operationId)).error, 'activity_unknown_blocked', mode);
++    assert.ok(markers.has(identity.tab), mode);
++  }
++  mode = 'held';
++  const checking = restarted.reconcile(identity, operationId);
++  await received.promise;
++  assert.equal((await restarted.reserve(identity, () => true)).error, 'activity_busy');
++  assert.equal((await restarted.reconcile(identity, operationId)).error, 'activity_busy');
++  held.resolve();
++  assert.deepEqual(await checking, { ok: true, operationId, state: 'SETTLED' });
++  assert.equal(markers.has(identity.tab), false);
++  mode = 'replay';
++  const afterCommit = fixture(markers, options).worker;
++  const committed = attempts;
++  assert.equal((await afterCommit.reconcile(identity, operationId)).ok, true);
++  assert.equal(attempts, committed, 'idempotent retry uses the receipt without replaying proof');
++  const next = await afterCommit.reserve(identity, () => true);
++  assert.ok(next.ok && next.operationId !== operationId);
++});
++
++test('legacy marker and failed reconciliation commit stay blocked; a new worker can retry', async () => {
++  const markers = new Map([[identity.tab, { operationId: 'legacy', documentId: identity.documentId }]]);
++  const ledger = createActivitySettlementLedger();
++  const options = {
++    id: () => crypto.randomUUID(),
++    readReceipt: async () => undefined,
++    fetchProof: async query => ledger.proof(query),
++    settleMarker: async () => { throw new Error('storage unavailable'); }
++  };
++  const { worker } = fixture(markers, options);
++  assert.equal((await worker.reserve(identity, () => true)).error, 'activity_unknown_blocked');
++  assert.equal(markers.get(identity.tab).operationId, 'legacy');
++  markers.clear();
++  const { operationId } = await worker.reserve(identity, () => true);
++  const result = await worker.run(identity, operationId, request => {
++    request.dispatched();
++    const desktop = ledger.admit(JSON.stringify({ ...request.marker, instance: ledger.instance }), 'a', '4');
++    desktop.settle('FAILED');
++  });
++  assert.equal(result.state, 'UNKNOWN');
++  assert.equal((await worker.reconcile(identity, operationId)).ok, false);
++  assert.equal(markers.get(identity.tab).operationId, operationId);
++  const restarted = fixture(markers, { ...options, settleMarker: async marker => markers.delete(marker.tab) }).worker;
++  assert.equal((await restarted.reconcile(identity, operationId)).ok, true);
++});
++
++test('restart and aborted dispatched request remain blocked without desktop proof', async () => {
++  const { worker, markers } = fixture();
++  const { operationId } = await worker.reserve(identity, () => true);
++  const dispatched = deferred();
++  const run = worker.run(identity, operationId, async ({ signal, dispatched: send }) => {
++    send();
++    await new Promise(resolve => {
++      signal.addEventListener('abort', resolve, { once: true });
++      dispatched.resolve();
++    });
++    return { ok: false };
++  });
++  await dispatched.promise;
++  const restarted = fixture(markers).worker;
++  assert.equal((await restarted.reserve(identity, () => true)).error, 'activity_unknown_blocked');
++  assert.equal((await restarted.cancel(identity, operationId, 'old')).ok, false);
++  assert.equal((await worker.cancel(identity, operationId, 'current')).state, 'UNKNOWN');
++  assert.equal((await run).state, 'UNKNOWN');
++  assert.equal(markers.has(identity.tab), true);
++  assert.equal(markers.get(identity.tab).operationId, operationId);
++  assert.equal(markers.get(identity.tab).epoch, identity.epoch);
++});
++
++test('the original reply retains useful data when natural completion wins the cancellation race', async () => {
++  const { worker } = fixture();
++  const { operationId } = await worker.reserve(identity, () => true);
++  const started = deferred(), response = deferred();
++  const run = worker.run(identity, operationId, async request => {
++    request.dispatched();
++    started.resolve();
++    await response.promise;
++    request.received();
++    return { ok: true, data: { followOutput: false } };
++  });
++  await started.promise;
++  const cancel = worker.cancel(identity, operationId, 'current');
++  response.resolve();
++  assert.deepEqual((await run).data, { followOutput: false });
++  assert.equal((await cancel).error, 'activity_result_pending');
++});
