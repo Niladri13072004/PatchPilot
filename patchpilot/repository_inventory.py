@@ -3,6 +3,7 @@
 This module does not authorize access: callers must hold and check the worker lease.
 """
 from dataclasses import dataclass
+from hashlib import sha256
 import os
 from pathlib import Path
 from time import monotonic
@@ -25,10 +26,12 @@ SECRET_NAMES = {'.env', '.npmrc', '.pypirc', '.netrc', 'credentials', 'id_rsa', 
 INSTRUCTIONS = {'agents.md', 'contributing.md', 'readme.md'}
 
 
-def inventory(root: Path, *, limits: InventoryLimits = InventoryLimits(), check=lambda: None, secure=True):
+def inventory(root: Path, *, limits: InventoryLimits = InventoryLimits(), check=lambda: None, secure=True,
+              verified_files=None, root_identity=None):
     """Inventory with confined access by default; insecure mode is for trusted input only."""
     root = Path(root)
-    if (not root.is_absolute() or (not secure and (root.is_symlink() or not root.is_dir()))
+    if (not root.is_absolute() or (not secure and (verified_files is not None or root_identity is not None
+                                                   or root.is_symlink() or not root.is_dir()))
             or any(v <= 0 for v in (limits.max_files, limits.max_file_bytes, limits.max_total_bytes,
                                     limits.max_depth, limits.timeout_seconds))):
         raise ValueError('Invalid analysis root or limits')
@@ -143,6 +146,8 @@ def inventory(root: Path, *, limits: InventoryLimits = InventoryLimits(), check=
                     raw = stream.read(limits.max_file_bytes + 1)
             if len(raw) != size:
                 raise ValueError('Repository file changed during inventory')
+            if verified_files is not None and verified_files.get(name) != sha256(raw).hexdigest():
+                raise ValueError('Workspace file differs from verified snapshot')
             total += len(raw)
             if b'\0' in raw:
                 entry['skipped'] = 'binary'
@@ -154,6 +159,10 @@ def inventory(root: Path, *, limits: InventoryLimits = InventoryLimits(), check=
         checkpoint()
 
     try:
+        if root_identity is not None:
+            info = os.fstat(root_fd)
+            if (info.st_dev, info.st_ino) != root_identity:
+                raise ValueError('Workspace root differs from verified snapshot')
         walk(root, 0)
     finally:
         if root_fd is not None:

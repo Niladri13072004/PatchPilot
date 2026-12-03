@@ -5,6 +5,8 @@ import json
 import hashlib
 import io
 import os
+import subprocess
+import sys
 import tarfile
 from queue import Queue
 from time import monotonic, sleep
@@ -88,12 +90,12 @@ class WorkerLifecycleTests(unittest.TestCase):
             conn.exec_driver_sql(f"DROP SCHEMA {schema} CASCADE")
         self.engine.dispose()
 
-    def queue(self):
+    def queue(self, *, base=BASE_COMMIT, title="Partial cartons"):
         preview_id = uuid4()
         self.store.save_preflight({
             "id": preview_id, "principal_id": "local-operator", "github_repository_id": 1,
             "repository": "test/cartons", "issue_number": 2, "issue_url": "https://github.com/test/cartons/issues/2",
-            "issue_title": "Partial cartons", "target_ref": "main", "base_commit_sha": BASE_COMMIT,
+            "issue_title": title, "target_ref": "main", "base_commit_sha": base,
             "mode": "LOCAL_SELF_HOSTED", "policy_sha256": "2" * 64, "provider_disclosure_sha256": "3" * 64,
         })
         return self.store.enqueue(
@@ -184,6 +186,118 @@ class WorkerLifecycleTests(unittest.TestCase):
                 records = connection.execute(select(workspaces).order_by(workspaces.c.generation)).mappings().all()
             self.assertEqual(len(records), 2)
             self.assertNotEqual(records[0]["attempt_id"], records[1]["attempt_id"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "confined repository analysis requires Linux")
+    def test_worker_prepares_a_git_repository_and_searches_persisted_navigation(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            fixture = root / "fixture"
+            fixture.mkdir()
+            sources = {
+                "src/retry.ts": b"import { policy } from './policy.js';\n"
+                                b"export function retryDecision() { return policy; }\n",
+                "src/policy.ts": b"export const policy = true;\n",
+                "src/index.ts": b"export { retryDecision as decide } from './retry';\n",
+            }
+            for name, data in sources.items():
+                path = fixture / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(data)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "core.autocrlf=false", "-C", str(fixture), *args])
+
+            git("init", "-q", "--template=")
+            git("add", "src")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgSign=false", "commit", "-qm", "Repository intelligence fixture")
+            commit, tree = [git("rev-parse", revision).decode().strip() for revision in ("HEAD", "HEAD^{tree}")]
+            entries = [{"path": name, "sha": git("rev-parse", f"HEAD:{name}").decode().strip(),
+                        "size": len(data), "type": "blob", "mode": "100644"} for name, data in sources.items()]
+            archive = git("archive", "--format=tar.gz", "--prefix=fixture/", commit)
+            session = self.queue(base=commit, title="Retry decision fails")
+            lease, authorization = self.store.claim(self.worker)
+            with patch.dict(os.environ, {"PATCHPILOT_WORKSPACE_ROOT": str(root / "workspaces")}), +                    patch("patchpilot.workspace.GitHubClient._read_json", side_effect=[
+                        {"sha": commit, "tree": {"sha": tree}}, {"sha": tree, "truncated": False, "tree": entries}]), +                    patch("patchpilot.workspace.build_opener") as opener:
+                opener.return_value.open.return_value = io.BytesIO(archive)
+                outcome = run_job(self.store, lease, authorization, None)
+            self.assertEqual(outcome, (None, None, "REPOSITORY_REPAIR_NOT_SUPPORTED"))
+            self.store.finish(lease, *outcome)
+            url = f"/api/v1/repairs/{session}/analysis"
+            report = self.client.get(url).json()["analysis"]
+            self.assertEqual((report["base_commit_sha"], report["status"]), (commit, "COMPLETED"))
+            self.assertEqual(report["result"]["inventory"]["file_count"], len(sources))
+            best = report["result"]["localization"][0]
+            self.assertEqual((best["symbol"], best["line"]), ("retryDecision", 2))
+            self.assertEqual(best["dependencies"][0]["to"], "src/policy.ts")
+            self.assertEqual(best["dependents"][0]["kind"], "reexport")
+            response = self.client.get(url + "/search", params={"q": "retryDecision"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(response.json()["hits"][0]["dependents"][0]["from"], "src/index.ts")
+            self.assertEqual(self.client.get(url + "/search", params={"q": "retry", "target_id": "0" * 64}).status_code, 404)
+            self.assertEqual(list((root / "workspaces").glob("patchpilot-*")), [])
+
+    def test_crashed_process_releases_lock_but_recovery_waits_for_cleanup(self):
+        from patchpilot.workspace import workspace_lock
+        first = self.queue()
+        lease, _ = self.store.claim(self.worker)
+        self.queue()
+        other, _ = self.store.claim(uuid4())
+        self.assertNotEqual(other.job_id, lease.job_id)
+        repo = PublicRepository(1, "test/cartons", "main", BASE_COMMIT)
+        with TemporaryDirectory() as folder:
+            manager = WorkspaceManager(Path(folder))
+            attempt = uuid4()
+            self.store.reserve_workspace(lease, attempt, manager.root, repo)
+            path = manager._path(first, attempt)
+            ready = manager.root / "ready"
+            child = """
+import sys
+from pathlib import Path
+from uuid import UUID
+from patchpilot.workspace import WorkspaceManager, workspace_lock
+root, session, attempt = Path(sys.argv[1]), UUID(sys.argv[2]), UUID(sys.argv[3])
+manager = WorkspaceManager(root)
+path = manager._path(session, attempt)
+with workspace_lock(root, session, attempt):
+    manager._ownership(path).mkdir()
+    path.mkdir()
+    (path / 'archive.tar.gz').write_bytes(b'interrupted')
+    (root / 'ready').touch()
+    sys.stdin.buffer.read(1)
+"""
+            process = subprocess.Popen([sys.executable, "-B", "-c", child, folder, str(first), str(attempt)],
+                                       stdin=subprocess.PIPE)
+            try:
+                deadline = monotonic() + 10
+                while not ready.exists() and process.poll() is None and monotonic() < deadline:
+                    sleep(0.02)
+                self.assertTrue(ready.exists(), "worker child did not hold its lock")
+                with self.assertRaises(WorkspaceError):
+                    self.store.finish(lease, None, None, "EARLY")
+                with self.engine.begin() as connection:
+                    connection.execute(leases.update().where(leases.c.job_id == lease.job_id).values(
+                        expires_at=datetime.now(UTC) - timedelta(seconds=5)))
+                self.store.expire_leases()
+                with self.assertRaises(WorkspaceError):
+                    reconcile_workspaces(self.store, lease.job_id, lease.generation)
+                self.store.reconciled(lease.job_id, lease.generation)
+                self.assertIsNone(self.store.claim(uuid4()))
+                self.assertTrue(path.exists())
+                self.store.heartbeat(other)
+                with workspace_lock(manager.root, uuid4(), uuid4()):
+                    pass
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=10)
+            reconcile_workspaces(self.store, lease.job_id, lease.generation)
+            self.store.reconciled(lease.job_id, lease.generation)
+            recovered, _ = self.store.claim(uuid4())
+            self.assertEqual(recovered.generation, lease.generation + 1)
+            self.assertFalse(path.exists())
+            self.assertFalse(manager._ownership(path).exists())
 
     def test_worker_cancel_during_download_is_recovered(self):
         session = self.queue()

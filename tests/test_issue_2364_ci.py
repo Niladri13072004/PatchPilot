@@ -278,6 +278,8 @@ function ambiguous() {
                 expires_at=now(connection) - timedelta(seconds=1)))
         self.store.expire_leases(reproduction_only=True)
         self.assertEqual(self.client.get(path).json()['analysis']['status'], 'ABANDONED')
+        from patchpilot.worker import reconcile_workspaces
+        reconcile_workspaces(self.store, old.job_id, old.generation)
         self.store.reconciled(old.job_id, old.generation)
         lease, _ = self.store.claim(uuid4(), reproduction_only=True)
         new_attempt = uuid4()
@@ -295,6 +297,7 @@ function ambiguous() {
             self.store.record_localization(old, {**workspace, 'attempt_id': attempt}, [])
         with self.assertRaises(IntakeError):
             self.store.analysis_for_localization(lease, {**workspace, 'base_commit_sha': 'f' * 40})
+        self.store.workspace_lease(lease, new_attempt, {'IN_USE'}, 'CLEANED')
         self.store.finish_reproduction(lease, 'BLOCKED', 'CI_ARTIFACT_MISSING', None)
         snapshot = self.client.get(f'/api/v1/repairs/{session}').json()
         self.assertEqual(snapshot['analysis'], self.client.get(path).json()['analysis'])

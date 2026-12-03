@@ -5,7 +5,6 @@ from contextlib import contextmanager
 import logging
 import os
 from pathlib import Path
-import re
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -15,6 +14,7 @@ from .fixture import APPROVED_SNAPSHOT, PatchRejected
 from .fixture_git import BASE_COMMIT
 from .intake_store import IntakeError, database_engine
 from .intake_schema import worker_jobs
+from .localization import module_navigation, search_symbols
 from .openrouter import DEFAULT_MODEL, ProviderError, setting
 from .repair import evaluate_repair
 from .sandbox import DockerSandbox, SandboxError
@@ -57,7 +57,8 @@ def prepared_workspace(store, lease, repository, attempt_id, manager=None, *, pi
                 result = manager._prepare(session_id, attempt_id, repository, lease_check=check)
         except Exception:
             check()
-            if not manager._path(session_id, attempt_id).exists():
+            if not os.path.lexists(manager._path(session_id, attempt_id)):
+                manager._cleanup(session_id, attempt_id)
                 store.workspace_lease(lease, attempt_id, {"DOWNLOADING"}, "CLEANED")
             raise
         store.workspace_lease(lease, attempt_id, {"DOWNLOADING"}, "IN_USE")
@@ -79,10 +80,14 @@ def reconcile_workspaces(store, job_id, generation):
     for record in records:
         manager = WorkspaceManager(Path(record["root"]))
         with workspace_lock(manager.root, record["session_id"], record["attempt_id"]):
-            with store.engine.begin() as connection:
+            with store._write() as connection:
                 row = store._job(connection, worker_jobs.c.id == job_id)
                 if row is None or row["generation"] != generation or row["state"] not in {"RECOVERY_PENDING", "TEARDOWN"}:
-                    raise WorkspaceError("Workspace cleanup requires a revoked worker generation")
+                    continue
+                status = connection.scalar(select(workspaces.c.status).where(
+                    workspaces.c.attempt_id == record["attempt_id"]))
+                if status in {None, "CLEANED"}:
+                    continue
                 manager._cleanup(record["session_id"], record["attempt_id"])
                 connection.execute(workspaces.update().where(workspaces.c.attempt_id == record["attempt_id"])
                                    .values(status="CLEANED"))
@@ -162,22 +167,11 @@ def repository_stage(workspace, check, store, lease, authorization, sandbox):
 
 
 def localization_candidates(analysis, issue_title):
-    """Rank candidate symbols using only source facts from the persisted AST."""
-    pattern = r'[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|$)'
-    def terms(value):
-        return {term.lower() for term in re.findall(pattern, value) if len(term) > 3}
-    keywords = terms(issue_title)
-    candidates = []
-    for entry in analysis["result"].get("files", []):
-        if entry["parse_status"] != "ok":
-            continue
-        for symbol in entry["symbols"]:
-            matches = sorted(keywords & terms(symbol["name"]))
-            if matches:
-                candidates.append({"path": entry["path"], "symbol": symbol["name"],
-                                   "kind": symbol["type"], "line": symbol["start_line"], "matched_terms": matches})
-    candidates.sort(key=lambda item: (-len(item["matched_terms"]), item["path"], item["line"], item["symbol"]))
-    return candidates[:12]
+    """Rank symbols and attach navigation from the persisted AST."""
+    result = analysis["result"]
+    candidates = search_symbols(result, issue_title)
+    navigation = module_navigation(result, {item["path"] for item in candidates})
+    return [{**item, **navigation[item["path"]]} for item in candidates]
 
 
 def analyze_prepared_workspace(workspace, check, store, lease):
@@ -192,7 +186,9 @@ def analyze_prepared_workspace(workspace, check, store, lease):
             limits = {"inventory_limits": InventoryLimits(max_file_bytes=size),
                       "parser_limits": ParserLimits(max_file_bytes=size, max_nodes=300000, timeout_seconds=12)}
         try:
-            result = analyze_repository(Path(workspace["path"]), check=check, **limits)
+            result = analyze_repository(Path(workspace["path"]), check=check,
+                                        verified_files=workspace.get("verified_files"),
+                                        root_identity=workspace.get("root_identity"), **limits)
         except (OSError, ValueError, RuntimeError) as error:
             if isinstance(error, IntakeError):
                 raise

@@ -81,6 +81,17 @@ export { x } from './x';
         self.assertEqual([entry['kind'] for entry in result['exports']], ['star', 'named', 'default'])
         self.assertEqual(result['exports'][1]['specifiers'][0]['alias'], 'Widget')
 
+    def test_default_arrow_and_namespace_reexport(self):
+        result = parse_file('a.ts', "export /* keep */ default () => { const local = 1; };"
+                                    " export * as tools from './tools';", timeout_seconds=30)
+        self.assertEqual(result['parse_status'], 'ok')
+        self.assertEqual(result['exports'][0]['kind'], 'default')
+        self.assertEqual(result['exports'][1]['specifiers'], [{'name': '*', 'alias': 'tools'}])
+        symbols = {item['name']: item for item in result['symbols']}
+        self.assertEqual(symbols['default']['type'], 'arrow_function')
+        self.assertEqual(symbols['local']['parent'], 'default')
+        self.assertFalse(symbols['local']['exported'])
+
     @unittest.skipUnless(sys.platform.startswith('linux'), 'secure workspace analysis requires Linux openat2')
     def test_isolated_deterministic_resolution_and_limits(self):
         with TemporaryDirectory() as folder:

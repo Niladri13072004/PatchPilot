@@ -23,6 +23,7 @@ from .fixture import APPROVED_SNAPSHOT, canonical_json, sha256
 from .fixture_git import BASE_COMMIT
 from .github import SHA_PATTERN, GitHubClient, GitHubError, PublicIssue
 from .intake_store import PREVIEW_TTL, IntakeError, IntakeStore, database_engine
+from .localization import module_navigation, search_symbols
 from .openrouter import DEFAULT_MODEL, setting
 from . import proposal
 from .proposal_store import ProposalStore
@@ -490,6 +491,20 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
             record = worker_store.repository_analysis(principal(request), session_id, target_id=target_id)
             return {"analysis": record}
+
+        @app.get("/api/v1/repairs/{session_id}/analysis/search")
+        def repository_search(session_id: UUID, request: Request, response: Response,
+                              q: Annotated[str, Query(min_length=1, max_length=128)],
+                              target_id: ExpectedTarget = None):
+            response.headers["Cache-Control"] = "no-store"
+            record = worker_store.repository_analysis(principal(request), session_id, target_id=target_id)
+            if record is None or record["status"] not in {"COMPLETED", "PARTIAL"}:
+                return {"hits": [], "analysis_status": record["status"] if record else None}
+            result = record["result"]
+            hits = search_symbols(result, q)
+            navigation = module_navigation(result, {hit["path"] for hit in hits})
+            return {"hits": [{**hit, **navigation[hit["path"]]} for hit in hits],
+                    "analysis_status": record["status"]}
 
         @app.get("/api/v1/repairs")
         def history(request: Request, response: Response, offset: Annotated[int, Query(ge=0)] = 0) -> RepairHistory:

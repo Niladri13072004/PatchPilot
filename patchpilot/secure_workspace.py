@@ -51,19 +51,24 @@ def open_beneath(root_fd, path, flags, *, no_xdev=True):
 
 
 def read_regular(root_fd, path, max_bytes):
-    fd = open_beneath(root_fd, path, os.O_RDONLY | os.O_NONBLOCK)
+    pinned = open_beneath(root_fd, path, os.O_PATH)
     try:
-        info = os.fstat(fd)
+        info = os.fstat(pinned)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError('Workspace file is not a single-link regular file')
         if info.st_size > max_bytes:
             raise ValueError('Workspace file exceeds the read limit')
-        with os.fdopen(fd, 'rb') as stream:
-            fd = -1
+        # Open the validated inode via the kernel's descriptor link, not its mutable name.
+        with open(f'/proc/self/fd/{pinned}', 'rb') as stream:
+            opened = os.fstat(stream.fileno())
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise ValueError('Workspace file descriptor changed')
             content = stream.read(max_bytes + 1)
-        if len(content) != info.st_size:
+            after = os.fstat(stream.fileno())
+        if (len(content) != info.st_size or after.st_nlink != 1 or
+                (after.st_size, after.st_mtime_ns, after.st_ctime_ns) !=
+                (info.st_size, info.st_mtime_ns, info.st_ctime_ns)):
             raise ValueError('Workspace file changed while reading')
         return content
     finally:
-        if fd >= 0:
-            os.close(fd)
+        os.close(pinned)

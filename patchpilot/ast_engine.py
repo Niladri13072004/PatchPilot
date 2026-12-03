@@ -9,7 +9,7 @@ import subprocess
 import sys
 from time import monotonic
 
-from .repository_inventory import inventory, InventoryLimits
+from .repository_inventory import EXCLUDED, inventory, InventoryLimits
 
 from tree_sitter import Language, Parser
 import tree_sitter
@@ -24,6 +24,7 @@ SYMBOLS = {
     'enum_declaration': 'enum', 'variable_declarator': 'variable',
 }
 MAX_FLOW_FACTS = 4096
+MODULE_EXTENSIONS = ('.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs')
 
 
 def _statement_facts(body, source):
@@ -98,14 +99,15 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                                 'line': node.start_point.row + 1, 'column': node.start_point.column + 1})
         exported = exported or node.type == 'export_statement'
         next_parent = parent
-        if node.type in SYMBOLS or (node.type in {'function_expression', 'class'} and exported):
+        default_arrow = node.type == 'arrow_function' and exported and node.parent.type == 'export_statement'
+        if node.type in SYMBOLS or (node.type in {'function_expression', 'class'} and exported) or default_arrow:
             name = node.child_by_field_name('name')
             if name is not None or exported:
                 label = source[name.start_byte:name.end_byte].decode('utf-8') if name else 'default'
                 body = node.child_by_field_name('body')
                 end = min(body.start_byte if body else node.end_byte, node.start_byte + 512)
                 value = node.child_by_field_name('value')
-                kind = ('arrow_function' if value and value.type == 'arrow_function' else
+                kind = ('arrow_function' if default_arrow or (value and value.type == 'arrow_function') else
                         SYMBOLS.get(node.type, 'function' if node.type == 'function_expression' else 'class'))
                 symbols.append({'name': label, 'type': kind, 'path': path,
                                 'start_line': node.start_point.row + 1, 'start_column': node.start_point.column + 1,
@@ -113,7 +115,7 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                                 'exported': exported, 'parent': parent,
                                 'signature': source[node.start_byte:end].decode('utf-8', 'ignore').strip()})
                 if kind in {'function', 'method', 'arrow_function'} and not has_error:
-                    flow_body = value.child_by_field_name('body') if kind == 'arrow_function' else body
+                    flow_body = value.child_by_field_name('body') if kind == 'arrow_function' and value else body
                     for fact in _statement_facts(flow_body, source):
                         if flow_count >= MAX_FLOW_FACTS:
                             flow_truncated = True
@@ -122,7 +124,7 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                         flow_count += 1
                 if len(symbols) > max_symbols:
                     raise ValueError('AST symbol limit exceeded')
-                if node.type in {'class_declaration', 'function_declaration', 'method_definition'}:
+                if kind in {'class', 'function', 'method', 'arrow_function'}:
                     next_parent = label
         if node.type in {'import_statement', 'export_statement'}:
             ref = node.child_by_field_name('source')
@@ -151,14 +153,18 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                         if original:
                             specifiers.append({'name': source[original.start_byte:original.end_byte].decode('utf-8'),
                                                'alias': source[alias.start_byte:alias.end_byte].decode('utf-8') if alias else None})
+                if clause.type == 'namespace_export':
+                    alias = clause.named_child(0)
+                    if alias:
+                        specifiers.append({'name': '*', 'alias': alias.text.decode('utf-8')})
             result = {'path': path, 'line': node.start_point.row + 1, 'module': module, 'specifiers': specifiers,
                       'resolution': ('escaped_specifier_unresolved' if module and '\\' in module else
                                      'unresolved_relative' if module and (module in ('.', '..') or module.startswith(('./', '../'))) else
                                      'external_or_alias' if module else 'local_export')}
             if node.type == 'export_statement':
-                declaration = source[node.start_byte:node.end_byte].decode('utf-8').lstrip()
-                result['kind'] = ('default' if declaration.startswith('export default') else
-                                  'star' if declaration.startswith('export *') else
+                tokens = {child.type for child in node.children}
+                result['kind'] = ('default' if 'default' in tokens else
+                                  'star' if '*' in tokens or 'namespace_export' in tokens else
                                   'named' if specifiers else 'declaration')
             (imports if node.type == 'import_statement' else exports).append(result)
         if node.type == 'call_expression':
@@ -173,7 +179,8 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
         if len(imports) + len(exports) > max_imports:
             raise ValueError('AST import/export limit exceeded')
         for child in reversed(node.named_children):
-            stack.append((child, next_parent, exported if node.type not in SYMBOLS and node.type not in {'function_expression', 'class'} else False))
+            stack.append((child, next_parent, exported if node.type not in SYMBOLS and
+                          node.type not in {'function_expression', 'class', 'arrow_function'} else False))
     local_exports = {item['name'] for entry in exports if entry['module'] is None for item in entry['specifiers']}
     for symbol in symbols:
         if symbol['parent'] is None and symbol['name'] in local_exports:
@@ -277,23 +284,23 @@ def parse_file(path, text, *, max_nodes=100000, max_symbols=10000, max_imports=1
         return {'path': path, 'parse_status': 'process_error'}
 
 
-def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limits=ParserLimits(), check=lambda: None):
+def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limits=ParserLimits(), check=lambda: None,
+                       verified_files=None, root_identity=None):
     """Analyze inventoried source in isolated child processes; no repository code is run."""
     if min(parser_limits.timeout_seconds, parser_limits.memory_bytes, parser_limits.max_nodes,
            parser_limits.max_symbols, parser_limits.max_imports, parser_limits.max_file_bytes) <= 0:
         return {'status': 'error', 'reason': 'invalid_limits', 'files': []}
     deadline = monotonic() + inventory_limits.timeout_seconds
     try:
-        catalog, texts = inventory(root, limits=inventory_limits, check=check, secure=True)
+        catalog, texts = inventory(root, limits=inventory_limits, check=check, secure=True,
+                                   verified_files=verified_files, root_identity=root_identity)
     except (OSError, ValueError, TimeoutError) as exc:
         return {'status': 'error', 'reason': type(exc).__name__, 'files': []}
-    extensions = ('.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs')
-    eligible = {item['path'] for item in catalog['files']
-                if not item.get('skipped') and PurePosixPath(item['path']).suffix.lower() in extensions}
+    eligible = {path for path in texts if PurePosixPath(path).suffix.lower() in MODULE_EXTENSIONS}
     files = []
     output_bytes = 0
     for path, source in sorted(texts.items()):
-        if PurePosixPath(path).suffix.lower() not in {'.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'}:
+        if path not in eligible:
             continue
         check()
         remaining = deadline - monotonic()
@@ -312,8 +319,12 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
             if resolved == '..' or resolved.startswith('../') or resolved.startswith('/'):
                 item['resolution'] = 'outside_workspace'
                 continue
-            candidates = [resolved] + [resolved + ext for ext in extensions]
-            candidates += [posixpath.join(resolved, 'index' + ext).removeprefix('./') for ext in extensions]
+            candidates = [resolved]
+            # TypeScript source commonly names the emitted JS path in ESM imports.
+            if path.endswith(('.ts', '.tsx')) and resolved.endswith('.js'):
+                candidates += [resolved[:-3] + ext for ext in ('.ts', '.tsx')]
+            candidates += [resolved + ext for ext in MODULE_EXTENSIONS]
+            candidates += [posixpath.join(resolved, 'index' + ext).removeprefix('./') for ext in MODULE_EXTENSIONS]
             match = next((candidate for candidate in candidates if candidate in eligible), None)
             item['resolution'] = 'resolved' if match else 'unresolved_relative'
             if match:
@@ -322,9 +333,15 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
         if output_bytes > 4 * 1024 * 1024:
             return {'status': 'partial', 'reason': 'analysis_output_limit', 'inventory': catalog, 'files': files}
         files.append(record)
-    excluded_source = any(PurePosixPath(item['path']).suffix.lower() in extensions and item['skipped'] in {
+    excluded_source = any(PurePosixPath(item['path']).suffix.lower() in MODULE_EXTENSIONS and item['skipped'] in {
         'file_size_limit', 'total_bytes_limit', 'non_utf8', 'binary', 'unsafe_or_changed'
     } for item in catalog['files'] if item.get('skipped'))
+    if verified_files is not None:
+        excluded_source |= any(
+            path not in eligible and PurePosixPath(path).suffix.lower() in MODULE_EXTENSIONS and
+            len(PurePosixPath(path).parts) <= inventory_limits.max_depth + 1 and
+            not any(part.lower() in EXCLUDED for part in PurePosixPath(path).parts[:-1])
+            for path in verified_files)
     return {'status': 'partial' if excluded_source or any(x['parse_status'] != 'ok' for x in files) else 'ok',
             'inventory': catalog, 'files': files}
 

@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from functools import cache
+from heapq import nsmallest
 import re
 
 from .fixture import sha256
@@ -11,6 +12,56 @@ from .github import clean_title
 def _terms(text):
     return {word.lower() for word in re.findall(r'[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|_|$)', text)
             if len(word) > 3}
+
+
+def search_symbols(result, query, limit=12):
+    """Search only parsed facts, with deterministic ranking and bounded results."""
+    keywords = _terms(query)
+    query = query.strip().casefold()
+    if not query:
+        return []
+
+    def hits():
+        for file in result.get('files', []):
+            if file.get('parse_status') != 'ok':
+                continue
+            path = file['path']
+            path_terms = _terms(path)
+            for symbol in file['symbols']:
+                name = symbol['name']
+                exact = name.casefold() == query
+                phrase = query in name.casefold() or query in path.casefold()
+                matched = keywords & _terms(name)
+                path_matches = keywords & path_terms
+                if phrase or matched or path_matches:
+                    rank = (-exact, -phrase, -len(matched), -len(path_matches),
+                            path, symbol['start_line'], name)
+                    yield rank, {'path': path, 'symbol': name, 'kind': symbol['type'],
+                                 'line': symbol['start_line'], 'end_line': symbol['end_line'],
+                                 'exported': symbol['exported'], 'matched_terms': sorted(matched | path_matches)}
+
+    return [hit for _, hit in nsmallest(limit, hits(), key=lambda item: item[0])]
+
+
+def module_navigation(result, paths, limit=12):
+    """Read resolved import and re-export edges in both directions."""
+    navigation = {path: {'dependencies': [], 'dependents': []} for path in paths}
+    for file in result.get('files', []):
+        if file.get('parse_status') != 'ok':
+            continue
+        path = file['path']
+        for kind in ('imports', 'exports'):
+            for item in file.get(kind, []):
+                if item['resolution'] != 'resolved':
+                    continue
+                target = item['resolved_path']
+                edge = {'from': path, 'to': target, 'line': item['line'],
+                        'kind': 'import' if kind == 'imports' else 'reexport'}
+                if path in navigation and len(navigation[path]['dependencies']) < limit:
+                    navigation[path]['dependencies'].append(edge)
+                if target in navigation and len(navigation[target]['dependents']) < limit:
+                    navigation[target]['dependents'].append(edge)
+    return navigation
 
 
 def _prose(markdown):

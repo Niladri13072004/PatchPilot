@@ -16,6 +16,7 @@ from .repair import Attempt, validate_evaluation
 from .repair_target import targets
 from . import reproduction as issue2364
 from .worker_schema import artifacts, attempts, evaluations, leases, outcomes, proposals, retries, workspaces, repository_analyses, reproduction_reports
+from .workspace import WorkspaceError
 
 
 LEASE_TTL = timedelta(seconds=45)
@@ -38,11 +39,19 @@ def stale() -> IntakeError:
 
 
 class WorkerStore(IntakeStore):
+    @staticmethod
+    def _has_pending_workspace(connection, job_id, generation):
+        return connection.scalar(select(workspaces.c.attempt_id).where(
+            workspaces.c.job_id == job_id, workspaces.c.generation == generation,
+            workspaces.c.status != "CLEANED").limit(1)) is not None
+
     def finish_reproduction(self, lease, verdict, reason, execution, issue_description=None):
         if verdict not in {"BLOCKED", "REPRODUCED", "NOT_REPRODUCED"} or (verdict != "BLOCKED" and not execution):
             raise ValueError("Invalid reproduction outcome")
         with self._write() as connection:
             row, _, current = self._lease(connection, lease)
+            if self._has_pending_workspace(connection, lease.job_id, lease.generation):
+                raise WorkspaceError("Workspace cleanup must finish before publishing reproduction results")
             authorization = connection.scalar(select(execution_authorizations.c.sandbox_policy).where(
                 execution_authorizations.c.id == row["authorization_id"]))
             session = session_view(connection.execute(session_select().where(
@@ -417,6 +426,8 @@ class WorkerStore(IntakeStore):
             row = self._job(connection, worker_jobs.c.id == job_id)
             if row is None or row["generation"] != generation or row["state"] not in {"RECOVERY_PENDING", "TEARDOWN"}:
                 return
+            if self._has_pending_workspace(connection, job_id, generation):
+                return
             if row["status"] == "CANCELLING":
                 self._terminal(connection, row, "CANCELLED", "OPERATOR_CANCELLED", False)
             elif row["status"] == "CLEANING_UP":
@@ -481,6 +492,8 @@ class WorkerStore(IntakeStore):
                                             if key != "verification"}) == canonical_json(report)):
                     return
             row, _, current = self._lease(connection, lease)
+            if self._has_pending_workspace(connection, lease.job_id, lease.generation):
+                raise WorkspaceError("Workspace cleanup must finish before publishing a repair outcome")
             if report is None:
                 self._terminal(connection, row, "ERRORED", error or "REPAIR_ERROR", False)
                 return

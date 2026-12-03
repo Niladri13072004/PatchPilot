@@ -11,6 +11,26 @@ from patchpilot.secure_workspace import WorkspaceAccessUnavailable, open_root, o
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux openat2')
 class SecureWorkspaceTests(unittest.TestCase):
+    def test_verified_snapshot_rejects_same_size_replacement_and_wrong_root(self):
+        from hashlib import sha256
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'source.js'
+            source.write_bytes(b'original')
+            verified = {'source.js': sha256(b'original').hexdigest()}
+            info = root.stat()
+            identity = (info.st_dev, info.st_ino)
+            self.assertEqual(inventory(root, verified_files=verified, root_identity=identity)[1],
+                             {'source.js': 'original'})
+            source.unlink()
+            source.write_bytes(b'replaced')
+            with self.assertRaisesRegex(ValueError, 'differs from verified snapshot'):
+                inventory(root, verified_files=verified, root_identity=identity)
+            newer = root / 'newer'
+            newer.mkdir()
+            with self.assertRaisesRegex(ValueError, 'root differs'):
+                inventory(newer, verified_files=verified, root_identity=identity)
+
     def test_file_symlink_and_hardlink_are_not_read(self):
         with TemporaryDirectory() as folder, TemporaryDirectory() as other:
             root, outside = Path(folder), Path(other)
