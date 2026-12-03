@@ -11,7 +11,9 @@ from .fixture import TARGET, canonical_json, expected_git_diff, load_fixture, sh
 from .fixture_git import BASE_COMMIT, load_revision
 from .fixture_harness import APPLY_COMMANDS, CHECKOUT_COMMANDS, HARNESS
 from .openrouter import propose
-from .sandbox import CHECK_TIMEOUT, CheckResult, DockerSandbox, ISOLATION_FLAGS, PYTHON_CHECK, SandboxError
+from .sandbox import (
+    CHECK_TIMEOUT, CheckResult, CleanedSandboxError, DockerSandbox, ISOLATION_FLAGS, PYTHON_CHECK, SandboxError,
+)
 from .test_selection import select_tests
 
 
@@ -144,8 +146,14 @@ def independent_fixture_evidence(sandbox, revision, attempt, candidate):
     evidence = []
     for stage, check in stages:
         inputs = {} if stage == "BASELINE" else {"candidate": diff, "patched_source": patched}
-        result = sandbox.check(revision, check, execution_binding=check_binding(attempt, stage, check, independent=True),
-                               **inputs)
+        binding = check_binding(attempt, stage, check, independent=True)
+        try:
+            result = sandbox.check(revision, check, execution_binding=binding, **inputs)
+        except CleanedSandboxError as error:
+            result = CheckResult(
+                check["id"], "INCONCLUSIVE", None, "", sandbox.image_digest, sandbox.image_id,
+                None, error.duration_ms, binding, error.run_id, "", None, "", str(error)[:512],
+            )
         evidence.append(Evidence(attempt, stage, result))
     return plan, evidence
 

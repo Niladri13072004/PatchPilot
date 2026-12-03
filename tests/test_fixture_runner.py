@@ -13,7 +13,7 @@ from patchpilot.fixture import PatchRejected, expected_git_diff, load_fixture, s
 from patchpilot.fixture_git import BASE_COMMIT, load_revision
 from patchpilot.openrouter import ProviderError, propose
 from patchpilot.repair import Attempt, Evidence, check_binding, proof_hash, repair, verdict
-from patchpilot.sandbox import CheckResult, DockerSandbox, SandboxError
+from patchpilot.sandbox import CheckResult, CleanedSandboxError, DockerSandbox, SandboxError
 
 
 class FixtureRunnerTests(unittest.TestCase):
@@ -224,9 +224,10 @@ class FixtureRunnerTests(unittest.TestCase):
             DockerSandbox, "_docker", side_effect=results
         ) as docker:
             worker = DockerSandbox(image)
-            with self.assertRaisesRegex(SandboxError, "time limit"):
+            with self.assertRaisesRegex(CleanedSandboxError, "time limit") as rejected:
                 worker.check(revision, self.profile["reproducer"], execution_binding="a" * 64)
 
+        self.assertRegex(rejected.exception.run_id, r"^[0-9a-f]{32}$")
         self.assertEqual(docker.call_args.args, ("rm", "--force", docker.call_args_list[3].args[-1]))
 
     def test_git_bundle_pins_exact_fixture_commit(self):

@@ -33,6 +33,15 @@ class SandboxError(RuntimeError):
     """The required isolated execution was unavailable or incomplete."""
 
 
+class CleanedSandboxError(SandboxError):
+    """The run has no exit status, but Docker confirmed teardown."""
+
+    def __init__(self, error: SandboxError, run_id: str, duration_ms: int):
+        super().__init__(str(error))
+        self.run_id = run_id
+        self.duration_ms = duration_ms
+
+
 @dataclass(frozen=True)
 class CheckResult:
     check_id: str
@@ -41,7 +50,7 @@ class CheckResult:
     source_sha256: str
     image_digest: str
     image_id: str
-    exit_code: int
+    exit_code: int | None
     duration_ms: int
     execution_binding: str
     run_id: str
@@ -133,6 +142,7 @@ class DockerSandbox:
         run_id = uuid4().hex
         name = f"patchpilot-fixture-{run_id}"
         start = time.monotonic()
+        failure = None
         try:
             with self.creation_lock:
                 if self.cancelled.is_set():
@@ -146,7 +156,8 @@ class DockerSandbox:
                 raise SandboxError("Docker could not create the isolated fixture container")
             run = self._docker("start", "--attach", "--interactive", name, text=script,
                                timeout=CHECK_TIMEOUT + DOCKER_TIMEOUT)
-            duration_ms = round((time.monotonic() - start) * 1000)
+        except SandboxError as error:
+            failure = error
         finally:
             removed = self._docker("rm", "--force", name, timeout=DOCKER_TIMEOUT)
             if removed.returncode != 0:
@@ -157,6 +168,9 @@ class DockerSandbox:
                 )
                 if names.returncode != 0 or name in names.stdout.splitlines():
                     raise SandboxError("Docker could not confirm fixture container cleanup")
+        duration_ms = round((time.monotonic() - start) * 1000)
+        if failure is not None:
+            raise CleanedSandboxError(failure, run_id, duration_ms) from failure
         return run, run_id, duration_ms
 
     def check(self, revision: FixtureRevision, check: dict, *, execution_binding: str,

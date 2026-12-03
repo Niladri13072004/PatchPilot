@@ -15,7 +15,8 @@ class RunProof(BaseModel):
     stage: str
     check_id: str
     commands: tuple[tuple[str, ...], ...]
-    exit_code: int
+    exit_code: int | None
+    status: str
     timeout_seconds: int
     duration_ms: int
     stdout_artifact_id: str
@@ -66,7 +67,8 @@ def manifest(report: dict, session: dict, created_at: datetime) -> dict:
             commands = (*checkout_commands, *APPLY_COMMANDS, PYTHON_CHECK)
         runs.append(RunProof(
             run_id=run_id, stage=test["stage"], check_id=test["check_id"], commands=commands,
-            exit_code=test["exit_code"], timeout_seconds=CHECK_TIMEOUT, duration_ms=test["duration_ms"],
+            exit_code=test["exit_code"], status=test["status"],
+            timeout_seconds=CHECK_TIMEOUT, duration_ms=test["duration_ms"],
             stdout_artifact_id=f"{run_id}-stdout", stdout_sha256=sha256(test["stdout"]),
             stderr_artifact_id=f"{run_id}-stderr", stderr_sha256=sha256(test["stderr"]),
         ))
