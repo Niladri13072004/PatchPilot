@@ -141,6 +141,7 @@ def fixture_job(store, lease, authorization, sandbox, attempt_id=None):
             job_id=lease.job_id.hex, lease_generation=lease.generation,
             attempt_id=attempt_id,
             on_attempt=lambda attempt, diff: store.record_attempt(lease, attempt, diff),
+            read_attempt=lambda attempt: store.registered_candidate(lease, attempt),
         )
         return report, diff, None
     except PatchRejected:

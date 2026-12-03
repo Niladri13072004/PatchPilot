@@ -474,6 +474,18 @@ class WorkerStore(IntakeStore):
             ))
             self._change(connection, row, "RUNNING", "LEASED", "PATCH_ATTEMPT_RECORDED", {"attempt_id": attempt.id})
 
+    def registered_candidate(self, lease: Lease, attempt: Attempt) -> bytes:
+        with self._write() as connection:
+            self._lease(connection, lease)
+            record = connection.execute(select(attempts.c.provenance, attempts.c.candidate).where(
+                attempts.c.job_id == lease.job_id, attempts.c.generation == lease.generation,
+                attempts.c.id == attempt.id,
+            )).mappings().one_or_none()
+            if (not record or record["provenance"] != asdict(attempt) or record["candidate"] is None
+                    or sha256(record["candidate"]) != attempt.diff_sha256):
+                raise ValueError("Independent verification requires the intact registered candidate")
+            return record["candidate"]
+
     def finish(self, lease: Lease, report: dict | None, diff: bytes | None, error=None) -> None:
         with self._write() as connection:
             row = self._job(connection, worker_jobs.c.id == lease.job_id)

@@ -13,7 +13,7 @@ from threading import Event, Lock
 import time
 from uuid import uuid4
 
-from .fixture import PatchRejected, expected_git_diff, sha256
+from .fixture import TARGET, expected_git_diff, sha256
 from .fixture_git import FixtureRevision
 from .fixture_harness import APPLY_COMMANDS, CHECKOUT_COMMANDS, HARNESS
 
@@ -129,25 +129,9 @@ class DockerSandbox:
             if self._names(*filters):
                 raise SandboxError("Docker could not confirm fixture container cleanup")
 
-    def check(self, revision: FixtureRevision, check: dict, *, execution_binding: str,
-              candidate: str | None = None, patched_source: str | None = None) -> CheckResult:
-        if not re.fullmatch(r"[0-9a-f]{64}", execution_binding):
-            raise SandboxError("A check must have a frozen execution binding")
-        updated = revision.source if patched_source is None else patched_source
-        expected_diff = None if candidate is None else expected_git_diff(revision.source, updated)
-        expected_applied = sha256(expected_diff) if expected_diff is not None else None
-        if len(revision.bundle) > 16 * 1024 or len(updated.encode("utf-8")) > 4096:
-            raise SandboxError("Fixture inputs exceed the sandbox limit")
+    def _run_isolated(self, script: str):
         run_id = uuid4().hex
         name = f"patchpilot-fixture-{run_id}"
-        payload = {
-            "bundle": b64encode(revision.bundle).decode("ascii"), "base_commit": revision.commit_sha,
-            "baseline_sha256": sha256(revision.source), "expected_source_sha256": sha256(updated),
-            "candidate": candidate, "expected_diff": expected_diff, "checkout_commands": CHECKOUT_COMMANDS,
-            "apply_commands": APPLY_COMMANDS, "count": check["count"], "capacity": check["capacity"],
-            "expected": check["expected"],
-        }
-        script = "".join(f"{key} = {value!r}\n" for key, value in payload.items()) + HARNESS
         start = time.monotonic()
         try:
             with self.creation_lock:
@@ -173,22 +157,50 @@ class DockerSandbox:
                 )
                 if names.returncode != 0 or name in names.stdout.splitlines():
                     raise SandboxError("Docker could not confirm fixture container cleanup")
+        return run, run_id, duration_ms
+
+    def check(self, revision: FixtureRevision, check: dict, *, execution_binding: str,
+              candidate: str | None = None, patched_source: str | None = None) -> CheckResult:
+        if not re.fullmatch(r"[0-9a-f]{64}", execution_binding):
+            raise SandboxError("A check must have a frozen execution binding")
+        updated = revision.source if patched_source is None else patched_source
+        expected_diff = None if candidate is None else expected_git_diff(revision.source, updated)
+        expected_applied = sha256(expected_diff) if expected_diff is not None else None
+        if len(revision.bundle) > 16 * 1024 or len(updated.encode("utf-8")) > 4096:
+            raise SandboxError("Fixture inputs exceed the sandbox limit")
+        payload = {
+            "bundle": b64encode(revision.bundle).decode("ascii"), "base_commit": revision.commit_sha,
+            "baseline_sha256": sha256(revision.source), "expected_source_sha256": sha256(updated),
+            "candidate": candidate, "candidate_sha256": sha256(candidate) if candidate is not None else None,
+            "allowed_paths": (TARGET,), "expected_diff": expected_diff, "checkout_commands": CHECKOUT_COMMANDS,
+            "apply_commands": APPLY_COMMANDS, "count": check["count"], "capacity": check["capacity"],
+            "expected": check["expected"],
+        }
+        script = "".join(f"{key} = {value!r}\n" for key, value in payload.items()) + HARNESS
+        run, run_id, duration_ms = self._run_isolated(script)
+        def incomplete(status):
+            return CheckResult(
+                check["id"], status, None, "", self.image_digest, self.image_id,
+                run.returncode, duration_ms, execution_binding, run_id, "", None,
+                run.stdout[:512], run.stderr[:512],
+            )
+
         if run.returncode == 40:
-            raise PatchRejected("Isolated Git application or the resulting diff failed its integrity check")
+            return incomplete("PATCH_REJECTED" if candidate is not None else "INCONCLUSIVE")
         if run.returncode not in {0, 1} or len(run.stdout) > 512 or run.stderr:
-            raise SandboxError("Fixture execution did not produce an admissible test result")
+            return incomplete("INCONCLUSIVE")
         try:
             raw = json.loads(run.stdout)
             observed = raw["observed"]
         except (ValueError, KeyError, TypeError):
-            raise SandboxError("Fixture did not emit its expected evidence record") from None
+            return incomplete("INCONCLUSIVE")
         if (observed is not None and type(observed) is not int) or raw != {
             "observed": observed, "commit": revision.commit_sha, "source_sha256": sha256(updated),
             "applied_diff_sha256": expected_applied,
         }:
-            raise SandboxError("Fixture emitted an invalid observation")
+            return incomplete("INCONCLUSIVE")
         if (run.returncode == 0) != (observed == check["expected"]):
-            raise SandboxError("Fixture output conflicts with its exit status")
+            return incomplete("INCONCLUSIVE")
         return CheckResult(
             check["id"], "PASSED" if run.returncode == 0 else "FAILED", observed,
             raw["source_sha256"], self.image_digest, self.image_id, run.returncode, duration_ms, execution_binding,

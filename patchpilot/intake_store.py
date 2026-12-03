@@ -149,7 +149,7 @@ class IntakeStore:
                     raise IntakeError(404, "REPAIR_NOT_FOUND", "Repair session not found")
                 eligible = source["status"] == "ERRORED" or (
                     source["status"] == "COMPLETED" and source["report"]
-                    and source["report"]["verdict"] in {"FAILED", "UNVERIFIED"}
+                    and source["report"]["verdict"] in {"FAILED", "UNVERIFIED", "INCONCLUSIVE"}
                 )
                 if not eligible or (source["github_repository_id"], source["issue_number"]) != (
                     preview["github_repository_id"], preview["issue_number"],

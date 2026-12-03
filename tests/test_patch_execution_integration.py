@@ -1,0 +1,58 @@
+from base64 import b64encode
+from difflib import unified_diff
+import os
+import unittest
+from uuid import uuid4
+
+from patchpilot.fixture import sha256
+from patchpilot.fixture_git import load_revision
+from patchpilot.fixture_harness import APPLY_COMMANDS, APPLY_PATCH, CHECKOUT_COMMANDS, PATCH_WORKSPACE
+from patchpilot.sandbox import DockerSandbox
+from patchpilot.test_selection import select_tests
+
+
+class TestSelectionTests(unittest.TestCase):
+    def test_selection_follows_dependents_and_keeps_mandatory_checks(self):
+        inventory = {"files": [{"path": name} for name in ("src.js", "api.js", "test.js", "control.js", "unrelated.js")]}
+        files = [{"path": source, "parse_status": "ok",
+                  "imports": [{"resolution": "resolved", "resolved_path": target}]}
+                 for source, target in (("api.js", "src.js"), ("test.js", "api.js"), ("src.js", "api.js"))]
+        cases = [{"id": path, "path": path, "covers": [], "required": path == "control.js"}
+                 for path in ("test.js", "control.js", "unrelated.js")]
+        report = select_tests(inventory, files, ["src.js"], cases)
+        self.assertEqual(report["impacted_paths"], ["api.js", "src.js", "test.js"])
+        self.assertEqual([item["id"] for item in report["selected"]], ["test.js", "control.js"])
+        with self.assertRaises(ValueError):
+            select_tests(inventory, files, ["src.js"], cases, limit=1)
+        with self.assertRaises(ValueError):
+            select_tests(inventory, files, ["missing.js"], cases)
+
+
+@unittest.skipUnless(os.environ.get("PATCHPILOT_TEST_REAL_RUNTIME") == "1", "requires the isolated Linux engine")
+class PhysicalPatchExecutionTests(unittest.TestCase):
+    def test_wrong_revision_conflict_and_off_scope_patch_leave_no_workspaces(self):
+        revision = load_revision()
+        source = revision.source
+        updated = source.replace("count // capacity", "(count + capacity - 1) // capacity")
+        candidate = "".join(unified_diff(source.splitlines(keepends=True), updated.splitlines(keepends=True),
+                                         "a/cartons.py", "b/cartons.py"))
+        scope = f"{uuid4().hex}-1"
+        sandbox = DockerSandbox(os.environ["PATCHPILOT_SANDBOX_IMAGE"], scope=scope)
+        self.addCleanup(sandbox.reconcile, scope)
+        for base, patch, expected in (
+            ("0" * 40, candidate, 41),
+            (revision.commit_sha, candidate.replace("-    return count", "-    return 23 + count"), 40),
+            (revision.commit_sha, candidate.replace("cartons.py", "checks.json"), 40),
+            (revision.commit_sha, candidate, 0),
+        ):
+            with self.subTest(base=base, expected=expected):
+                payload = {
+                    "bundle": b64encode(revision.bundle).decode(), "base_commit": base,
+                    "checkout_commands": CHECKOUT_COMMANDS, "apply_commands": APPLY_COMMANDS,
+                    "candidate": patch, "candidate_sha256": sha256(patch), "allowed_paths": ("cartons.py",),
+                    "expected_diff": None,
+                }
+                script = "".join(f"{k} = {v!r}\n" for k, v in payload.items()) + PATCH_WORKSPACE + APPLY_PATCH
+                result, _, _ = sandbox._run_isolated(script)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(sandbox._names("--filter", f"label=studio.patchpilot.scope={scope}"), [])

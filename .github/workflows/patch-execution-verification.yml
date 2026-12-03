@@ -1,0 +1,64 @@
+name: Patch execution and independent verification
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/patch-execution-verification]
+permissions:
+  contents: read
+jobs:
+  verification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: patchpilot_ci
+          POSTGRES_PASSWORD: disposable-ci-only
+          POSTGRES_DB: patch_ci
+        ports: ['5432/tcp']
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U patchpilot_ci -d patch_ci"
+          --health-interval 5s --health-timeout 4s --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned controller dependencies
+        run: python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-api.txt
+      - name: Build the isolated Linux runtime
+        run: |
+          docker info --format '{{.OSType}}' | grep -x linux
+          docker build -f Dockerfile.fixture -t patchpilot-fixture:milestones .
+          docker build -f Dockerfile.repository-verification -t patchpilot-replay:milestones .
+          printf 'PATCHPILOT_SANDBOX_IMAGE=%s\n' "$(docker image inspect --format '{{.Id}}' patchpilot-replay:milestones)" >> "$GITHUB_ENV"
+      - name: Run SQLite and Linux security regression suite
+        run: .venv/bin/python -B -m unittest discover -s tests -v
+      - name: Run PostgreSQL, worker lifecycle and physical sandbox regressions
+        env:
+          PATCHPILOT_TEST_DATABASE_URL: postgresql+psycopg://patchpilot_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/patch_ci
+          PATCHPILOT_TEST_REAL_RUNTIME: '1'
+        run: |
+          DATABASE_URL="$PATCHPILOT_TEST_DATABASE_URL" .venv/bin/python -B -m alembic upgrade head
+          .venv/bin/python -B -m unittest discover -s tests -v
+      - name: Replay exact candidate against the pinned PatchPilot repository
+        run: |
+          mkdir -p evidence
+          base=8dd8db4fd757ceafa867fc97b789a072d741bc78
+          approved=16fa266813e4e9f6607cb0a6ccfc8f5862b0d3f0
+          git merge-base --is-ancestor "$base" "$approved"
+          git update-ref refs/patchpilot/reference-base "$base"
+          git bundle create evidence/reference.bundle refs/patchpilot/reference-base
+          git diff --binary --no-ext-diff --abbrev=8 "$base" "$approved" -- patchpilot/ast_engine.py > evidence/candidate.patch
+          echo '312392a21a3c3e5857988cf55a0746fc587c43894af99bf8bb45834c718215e6  evidence/candidate.patch' | sha256sum -c
+          PYTHONPATH=. .venv/bin/python -B scripts/verify_repository_milestones.py --bundle evidence/reference.bundle --candidate evidence/candidate.patch --image "$PATCHPILOT_SANDBOX_IMAGE" --report evidence/verification.json
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: always()
+        with:
+          name: patch-execution-and-verification
+          path: |
+            evidence/verification.json
+            evidence/candidate.patch
+          if-no-files-found: warn
+          retention-days: 7
