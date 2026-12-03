@@ -398,7 +398,7 @@ export default function Studio() {
   const report = current?.report;
   const preflightPending = mode === null || !!pending;
   const canRetry = current?.status === "ERRORED" || (current?.status === "COMPLETED" &&
-    (current.verdict === "FAILED" || current.verdict === "UNVERIFIED"));
+    (current.verdict === "FAILED" || current.verdict === "UNVERIFIED" || current.verdict === "INCONCLUSIVE"));
   return (
     <>
       <header className="topbar">

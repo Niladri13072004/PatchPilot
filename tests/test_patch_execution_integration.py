@@ -39,20 +39,28 @@ class PhysicalPatchExecutionTests(unittest.TestCase):
         scope = f"{uuid4().hex}-1"
         sandbox = DockerSandbox(os.environ["PATCHPILOT_SANDBOX_IMAGE"], scope=scope)
         self.addCleanup(sandbox.reconcile, scope)
-        for base, patch, expected in (
-            ("0" * 40, candidate, 41),
-            (revision.commit_sha, candidate.replace("-    return count", "-    return 23 + count"), 40),
-            (revision.commit_sha, candidate.replace("cartons.py", "checks.json"), 40),
-            (revision.commit_sha, candidate, 0),
+        conflicting_file = candidate.replace("cartons.py", "checks.json")
+        for base, patch, paths, expected, untouched in (
+            ("0" * 40, candidate, ("cartons.py",), 41, False),
+            (revision.commit_sha, candidate.replace("-    return count", "-    return 23 + count"),
+             ("cartons.py",), 40, True),
+            (revision.commit_sha, conflicting_file, ("cartons.py",), 40, True),
+            (revision.commit_sha, candidate + conflicting_file, ("cartons.py", "checks.json"), 40, True),
+            (revision.commit_sha, candidate, ("cartons.py",), 0, False),
         ):
             with self.subTest(base=base, expected=expected):
                 payload = {
                     "bundle": b64encode(revision.bundle).decode(), "base_commit": base,
                     "checkout_commands": CHECKOUT_COMMANDS, "apply_commands": APPLY_COMMANDS,
-                    "candidate": patch, "candidate_sha256": sha256(patch), "allowed_paths": ("cartons.py",),
+                    "candidate": patch, "candidate_sha256": sha256(patch), "allowed_paths": paths,
                     "expected_diff": None,
                 }
-                script = "".join(f"{k} = {v!r}\n" for k, v in payload.items()) + PATCH_WORKSPACE + APPLY_PATCH
+                script = "".join(f"{k} = {v!r}\n" for k, v in payload.items()) + PATCH_WORKSPACE
+                if untouched:
+                    script += "\nimport atexit\natexit.register(lambda: print('tree-clean', not git(status)))\n"
+                script += APPLY_PATCH
                 result, _, _ = sandbox._run_isolated(script)
                 self.assertEqual(result.returncode, expected, result.stderr)
+                if untouched:
+                    self.assertEqual(result.stdout.strip(), "tree-clean True")
                 self.assertEqual(sandbox._names("--filter", f"label=studio.patchpilot.scope={scope}"), [])

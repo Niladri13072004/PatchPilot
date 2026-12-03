@@ -610,8 +610,17 @@ with workspace_lock(manager.root, session, attempt):
 
     @unittest.skipUnless(os.environ.get("PATCHPILOT_TEST_REAL_RUNTIME") == "1", "requires the isolated Linux engine")
     def test_physical_worker_replays_frozen_candidate_and_publishes_proof(self):
-        session = self.queue()
-        lease, _ = self.store.claim(self.worker)
+        with patch.dict(os.environ, {"PATCHPILOT_LOCAL_FIXTURE": "1", "PATCHPILOT_MODE": "LOCAL_SELF_HOSTED"}):
+            client = self.enterContext(TestClient(create_app(store=self.store), base_url="http://localhost",
+                                                  client=("127.0.0.1", 55000)))
+            preflight = client.post("/api/v1/local-fixture-preflight")
+            self.assertEqual(preflight.status_code, 200, preflight.text)
+            authorized = client.post("/api/v1/repairs", headers={"Idempotency-Key": "physical-verification"},
+                                     json={"preflight_id": preflight.json()["preflight_id"],
+                                           "confirmed_base_commit_sha": BASE_COMMIT, "authorize_execution": True})
+            self.assertEqual(authorized.status_code, 202, authorized.text)
+            session = authorized.json()["session_id"]
+        lease, authorization = self.store.claim(self.worker)
         scope = f"{lease.job_id.hex}-{lease.generation}"
         sandbox = DockerSandbox(os.environ["PATCHPILOT_SANDBOX_IMAGE"], scope=scope)
         self.addCleanup(sandbox.reconcile, scope)
@@ -620,11 +629,8 @@ with workspace_lock(manager.root, session, attempt):
         candidate = "".join(unified_diff(source.splitlines(keepends=True), patched.splitlines(keepends=True),
                                          "a/cartons.py", "b/cartons.py"))
         with patch("patchpilot.repair.propose", return_value={"unified_diff": candidate, "model": "test/model"}):
-            report, diff = evaluate_repair(
-                sandbox, job_id=lease.job_id.hex, lease_generation=lease.generation,
-                on_attempt=lambda attempt, data: self.store.record_attempt(lease, attempt, data),
-                read_attempt=lambda attempt: self.store.registered_candidate(lease, attempt),
-            )
+            report, diff, error = run_job(self.store, lease, authorization, sandbox)
+        self.assertIsNone(error)
         self.assertEqual(report["verdict"], "VERIFIED", report)
         self.assertEqual(diff, candidate.encode())
         self.assertEqual([r["exit_code"] for r in report["tests"]], [1, 0, 0, 0])
