@@ -1,0 +1,61 @@
+name: Issue 2364 isolated MV3 validation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: controller
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: totec448-spec/chat-on-steroids
+          ref: 7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec
+          persist-credentials: false
+          path: target
+      - name: Verify candidate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          test "$(git -C target rev-parse HEAD)" = 7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec
+          echo 'dd9909a5dad3d7d1ab90f96f1fbec3f7016ccc543f834315b8c589837f773466  controller/scripts/issue2364-transport-candidate.diff' | sha256sum -c
+          git -C target apply --check "$PWD/controller/scripts/issue2364-transport-candidate.diff"
+          git -C target apply "$PWD/controller/scripts/issue2364-transport-candidate.diff"
+          git -C target add -- extension/activity-lifecycle.mjs extension/background.js extension/content.js extension/manifest.json test/patchpilot-activity-gate.test.cjs test/patchpilot-activity-integration.cjs test/patchpilot-activity-lifecycle.test.mjs
+          git -C target diff --cached --binary --no-ext-diff > evidence/applied.diff
+          echo 'dd9909a5dad3d7d1ab90f96f1fbec3f7016ccc543f834315b8c589837f773466  evidence/applied.diff' | sha256sum -c
+          printf '%s\n' 'candidate commit 57a36e0cfed2b7a1b65480ac88ec40a5f9812763' > evidence/provenance.txt
+          uname -a >> evidence/provenance.txt
+      - name: Install pinned test driver
+        run: |
+          set -euo pipefail
+          mkdir -p driver
+          npm install --prefix driver --no-save --ignore-scripts --no-audit --no-fund playwright@1.65.1
+          docker pull mcr.microsoft.com/playwright:v1.65.1-noble
+          docker image inspect --format '{{.Id}}' mcr.microsoft.com/playwright:v1.65.1-noble >> evidence/provenance.txt
+      - name: Run isolated browser suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod a+rwx evidence
+          set +e
+          timeout -k 10s 600s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 --memory 2g --memory-swap 2g --pids-limit 256 --cpus 2 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m --shm-size 256m -e HOME=/tmp -e PATCHPILOT_PLAYWRIGHT=/driver/node_modules/playwright -e PATCHPILOT_CLOCK=/controller/scripts/issue2364_fake_clock.cjs -v "$PWD/driver:/driver:ro" -v "$PWD/controller:/controller:ro" -v "$PWD/target:/target:ro" -v "$PWD/evidence:/evidence" mcr.microsoft.com/playwright:v1.65.1-noble bash -c 'set -o pipefail; node --test /target/test/patchpilot-activity-gate.test.cjs /target/test/patchpilot-activity-lifecycle.test.mjs && node /target/test/patchpilot-activity-integration.cjs /evidence/browser' > evidence/run.log 2>&1
+          result=$?
+          set -e
+          echo "$result" > evidence/exit-code.txt
+          cat evidence/run.log
+          exit "$result"
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: issue2364-mv3-validation
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
