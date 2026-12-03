@@ -230,7 +230,7 @@ Updates the approved arithmetic return in `cartons.py`.
 
 ## Independent verification
 
-**VERIFIED**. Baseline reproduced the defect. The patched reproducer and regressions passed.
+**VERIFIED for `{head}`**. Baseline reproduced the defect. The patched reproducer and regressions passed.
 
 {lines}
 
@@ -285,6 +285,40 @@ def publish(client, policy, run_id):
     if (pr.get("head", {}).get("sha") != head or pr.get("base", {}).get("repo", {}).get("id") != policy.repository_id):
         raise PublicationError("GitHub returned a PR for different Git references")
     return pr
+
+
+def revise(client, policy, number, head):
+    """Fast-forward the managed head and dispatch verification from the protected base."""
+    repository(client, policy, write=True)
+    protection(client, policy)
+    pr = client.request(policy.api + f"/pulls/{number}")
+    target = pr.get("head", {})
+    base = pr.get("base", {})
+    if (pr.get("state") != "open" or policy.marker not in (pr.get("body") or "")
+            or (target.get("ref"), target.get("repo", {}).get("id")) != (HEAD, policy.repository_id)
+            or (base.get("ref"), base.get("repo", {}).get("id"), base.get("sha")) !=
+            (BASE, policy.repository_id, policy.base_sha)):
+        raise PublicationError("The revision must belong to the open managed PR")
+    current = branch_sha(client, policy, HEAD)
+    if target.get("sha") != current:
+        raise PublicationError("GitHub has not observed the current PR head")
+    candidate(client, policy, head)
+    workflow = policy.api + "/actions/workflows/" + WORKFLOW
+    metadata = client.request(workflow)
+    if metadata.get("state") != "active" or metadata.get("path") != ".github/workflows/" + WORKFLOW:
+        raise PublicationError("The trusted verification workflow is unavailable")
+    if head != current:
+        commit = client.request(policy.api + f"/git/commits/{head}")
+        if commit.get("sha") != head or [parent["sha"] for parent in commit["parents"]] != [current]:
+            raise PublicationError("A revision must build directly on the current managed head")
+        client.request(policy.api + "/git/refs/heads/" + quote(HEAD, safe="/"), "PATCH", {
+            "sha":head, "force":False,
+        })
+    if branch_sha(client, policy, HEAD) != head:
+        raise PublicationError("The branch moved before verification could be dispatched")
+    # Retrying after a lost dispatch response never changes the branch again.
+    run = client.request(workflow + "/dispatches", "POST", {"ref":BASE, "inputs":{"head_sha":head}})
+    return {"number":number, "head_sha":head, "workflow_run_id":(run or {}).get("workflow_run_id")}
 
 
 def reviews(client, policy, number):

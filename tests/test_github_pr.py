@@ -6,7 +6,8 @@ from zipfile import ZipFile
 
 from patchpilot.fixture import sha256
 from patchpilot.github_pr import (
-    CHECK, CHECK_APP_ID, GitHubPRClient, HEAD, PRPolicy, PublicationError, protection, publish, read_verified, reviews,
+    CHECK, CHECK_APP_ID, GitHubPRClient, HEAD, PRPolicy, PublicationError, protection, publish, read_verified,
+    revise, reviews,
 )
 
 
@@ -78,6 +79,53 @@ class GitHubPRTests(unittest.TestCase):
             result = reviews(client, self.policy, 2)
         self.assertEqual(result["reviews"][0]["commit_sha"], "c" * 40)
         self.assertEqual(result["reviews"][0]["state"], "CHANGES_REQUESTED")
+
+    def test_revision_fast_forwards_then_dispatches_for_exact_head(self):
+        client = Mock(spec=GitHubPRClient)
+        previous = "c" * 40
+        pr = {"state":"open", "body":self.policy.marker,
+              "head":{"ref":HEAD, "sha":previous, "repo":{"id":17}},
+              "base":{"ref":"main", "sha":self.policy.base_sha, "repo":{"id":17}}}
+        workflow = {"state":"active", "path":".github/workflows/patchpilot-pr-fixture.yml"}
+        client.request.side_effect = [pr, workflow, {"sha":self.head, "parents":[{"sha":previous}]},
+                                      None, {"workflow_run_id":42}]
+        with patch("patchpilot.github_pr.repository"), patch("patchpilot.github_pr.protection"), \
+                patch("patchpilot.github_pr.candidate"), \
+                patch("patchpilot.github_pr.branch_sha", side_effect=[previous, self.head]):
+            result = revise(client, self.policy, 2, self.head)
+        self.assertEqual(result, {"number":2, "head_sha":self.head, "workflow_run_id":42})
+        self.assertEqual([call.args[1:] for call in client.request.call_args_list[-2:]], [
+            ("PATCH", {"sha":self.head, "force":False}),
+            ("POST", {"ref":"main", "inputs":{"head_sha":self.head}}),
+        ])
+
+        pr["head"]["sha"] = self.head
+        client.request.reset_mock()
+        client.request.side_effect = [pr, workflow, {"workflow_run_id":43}]
+        with patch("patchpilot.github_pr.repository"), patch("patchpilot.github_pr.protection"), \
+                patch("patchpilot.github_pr.candidate"), \
+                patch("patchpilot.github_pr.branch_sha", return_value=self.head):
+            self.assertEqual(revise(client, self.policy, 2, self.head)["workflow_run_id"], 43)
+        self.assertFalse(any(call.args[1:2] == ("PATCH",) for call in client.request.call_args_list))
+
+    def test_revision_rejects_wrong_pr_or_non_fast_forward_before_writes(self):
+        client = Mock(spec=GitHubPRClient)
+        previous = "c" * 40
+        pr = {"state":"open", "body":self.policy.marker,
+              "head":{"ref":HEAD, "sha":previous, "repo":{"id":17}},
+              "base":{"ref":"main", "sha":self.policy.base_sha, "repo":{"id":17}}}
+        workflow = {"state":"active", "path":".github/workflows/patchpilot-pr-fixture.yml"}
+        cases = [[{**pr, "head":{**pr["head"], "repo":{"id":18}}}],
+                 [pr, workflow, {"sha":self.head, "parents":[{"sha":self.policy.base_sha}]}]]
+        with patch("patchpilot.github_pr.repository"), patch("patchpilot.github_pr.protection"), \
+                patch("patchpilot.github_pr.candidate"), \
+                patch("patchpilot.github_pr.branch_sha", return_value=previous):
+            for case in cases:
+                client.request.reset_mock()
+                client.request.side_effect = case
+                with self.assertRaises(PublicationError):
+                    revise(client, self.policy, 2, self.head)
+                self.assertTrue(all(len(call.args) == 1 for call in client.request.call_args_list))
 
     def test_verification_requires_matching_artifact_and_check_identity(self):
         client = Mock(spec=GitHubPRClient)
