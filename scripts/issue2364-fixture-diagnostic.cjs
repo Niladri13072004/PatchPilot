@@ -73,6 +73,7 @@ async function main() {
   let activity = NO_WORD, pending = null, activityCount = 0;
   const bridge = http.createServer((request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
+    console.log(JSON.stringify({ts:Date.now(),event:'bridge_request',path:url.pathname}));
     const answer = data => {
       response.writeHead(200, { 'Content-Type': 'application/json' });
       response.end(JSON.stringify(data));
@@ -99,7 +100,6 @@ async function main() {
     context = await chromium.launchPersistentContext(path.join(output, 'profile'), {
       channel: 'chromium', headless: true, chromiumSandbox: true,
       args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension,
-        '--proxy-server=http://127.0.0.1:1', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost',
         '--disable-background-networking', '--disable-crashpad-for-testing'],
       ignoreDefaultArgs: ['--disable-back-forward-cache']
     });
