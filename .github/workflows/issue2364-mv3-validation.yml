@@ -56,7 +56,7 @@ jobs:
           sudo mv /opt/issue2364/extension /opt/issue2364/target/
           sudo cp -r "$RUNNER_TEMP/issue2364-browsers" /opt/issue2364/browsers
           sudo cp target/test/patchpilot-activity-* /opt/issue2364/target/test/
-          sudo install -m 0644 controller/scripts/issue2364_fake_clock.cjs controller/scripts/issue2364-mv3-smoke.cjs /opt/issue2364/
+          sudo install -m 0644 controller/scripts/issue2364_fake_clock.cjs controller/scripts/issue2364-mv3-smoke.cjs controller/scripts/issue2364-linux-crashpad.cjs /opt/issue2364/
           sudo install -m 0755 "$(command -v node)" /opt/issue2364/node
           sudo install -d -m 0700 -o patchpilot-browser /opt/issue2364/output
           sudo ip netns add issue2364
@@ -88,7 +88,7 @@ jobs:
         run: |
           set -o pipefail
           "$RUNNER_TEMP/issue2364-run" --test target/test/patchpilot-activity-gate.test.cjs target/test/patchpilot-activity-lifecycle.test.mjs 2>&1 | tee evidence/focused.log
-          "$RUNNER_TEMP/issue2364-run" target/test/patchpilot-activity-integration.cjs /opt/issue2364/output/browser 2>&1 | tee evidence/run.log
+          "$RUNNER_TEMP/issue2364-run" --require /opt/issue2364/issue2364-linux-crashpad.cjs target/test/patchpilot-activity-integration.cjs /opt/issue2364/output/browser 2>&1 | tee evidence/run.log
       - name: Collect browser result
         if: always()
         run: |
