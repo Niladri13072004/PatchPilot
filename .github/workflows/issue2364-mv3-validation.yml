@@ -30,7 +30,7 @@ jobs:
           git -C target apply --check "$PWD/controller/scripts/issue2364-transport-candidate.diff"
           git -C target apply "$PWD/controller/scripts/issue2364-transport-candidate.diff"
           git -C target add -- extension/activity-lifecycle.mjs extension/background.js extension/content.js extension/manifest.json test/patchpilot-activity-gate.test.cjs test/patchpilot-activity-integration.cjs test/patchpilot-activity-lifecycle.test.mjs
-          git -C target diff --cached --binary --no-ext-diff > evidence/applied.diff
+          git -C target diff --cached --binary --no-ext-diff --abbrev=8 > evidence/applied.diff
           echo 'dd9909a5dad3d7d1ab90f96f1fbec3f7016ccc543f834315b8c589837f773466  evidence/applied.diff' | sha256sum -c
           printf '%s\n' 'candidate commit 57a36e0cfed2b7a1b65480ac88ec40a5f9812763' > evidence/provenance.txt
           uname -a >> evidence/provenance.txt
