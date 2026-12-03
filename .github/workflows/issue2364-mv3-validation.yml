@@ -29,13 +29,13 @@ jobs:
           set -euo pipefail
           mkdir -p evidence
           test "$(git -C target rev-parse HEAD)" = 7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec
-          echo '1cbf903159ba609f4f84f43c6c1e89032fd37e8ffd961943fde2360f3009fc36  controller/scripts/issue2364-bridge-settlement.diff' | sha256sum -c
+          echo '6d9f76ebd95492943fb8b02c49ae88a53628241ec820acf33b051c0b00f10569  controller/scripts/issue2364-bridge-settlement.diff' | sha256sum -c
           git -C target apply --check "$PWD/controller/scripts/issue2364-bridge-settlement.diff"
           git -C target apply "$PWD/controller/scripts/issue2364-bridge-settlement.diff"
           git -C target add -- extension/activity-lifecycle.mjs extension/background.js extension/content.js extension/manifest.json src/main/activity-settlement.ts src/main/bridge.ts test/bridge.test.ts test/patchpilot-activity-gate.test.cjs test/patchpilot-activity-integration.cjs test/patchpilot-activity-lifecycle.test.mjs
           git -C target diff --cached --binary --no-ext-diff --abbrev=8 > evidence/applied.diff
-          echo '1cbf903159ba609f4f84f43c6c1e89032fd37e8ffd961943fde2360f3009fc36  evidence/applied.diff' | sha256sum -c
-          printf '%s\n' 'candidate commit e0a15e0c3976765885b987b2b5bbb26f45c29f6d' > evidence/provenance.txt
+          echo '6d9f76ebd95492943fb8b02c49ae88a53628241ec820acf33b051c0b00f10569  evidence/applied.diff' | sha256sum -c
+          printf '%s\n' 'candidate commit cdf98089e6bebc9bac4564cc93ff47d03579a26e' > evidence/provenance.txt
           uname -a >> evidence/provenance.txt
       - name: Install pinned test driver
         env:
@@ -103,7 +103,7 @@ jobs:
         run: |
           set -euo pipefail
           test -f evidence/applied.diff
-          echo '1cbf903159ba609f4f84f43c6c1e89032fd37e8ffd961943fde2360f3009fc36  evidence/applied.diff' | sha256sum -c
+          echo '6d9f76ebd95492943fb8b02c49ae88a53628241ec820acf33b051c0b00f10569  evidence/applied.diff' | sha256sum -c
           sudo ip -n issue2364 -o link show | tee evidence/bridge-network.log
           test "$(sudo ip -n issue2364 -o link show | wc -l)" = 1
           test -z "$(sudo ip -n issue2364 route show default)"
@@ -111,7 +111,7 @@ jobs:
           tar -C target --exclude=.git -cf - . | sudo tar -C /opt/issue2364/bridge-source -xf -
           sudo chown -R patchpilot-browser:patchpilot-browser /opt/issue2364/bridge-source
           cd /opt/issue2364/bridge-source
-          timeout -k 10s 360s sudo ip netns exec issue2364 setpriv --reuid=patchpilot-browser --regid=patchpilot-browser --clear-groups --no-new-privs +            env -i PATH=/usr/bin:/bin HOME=/opt/issue2364/output /opt/issue2364/node node_modules/vitest/vitest.mjs run +            test/bridge.test.ts test/bridge-port-lifecycle.test.ts --maxWorkers=1 2>&1 | tee "$GITHUB_WORKSPACE/evidence/bridge-regression.log"
+          timeout -k 10s 360s sudo ip netns exec issue2364 setpriv --reuid=patchpilot-browser --regid=patchpilot-browser --clear-groups --no-new-privs env -i PATH=/usr/bin:/bin HOME=/opt/issue2364/output /opt/issue2364/node node_modules/vitest/vitest.mjs run test/bridge.test.ts test/bridge-port-lifecycle.test.ts --maxWorkers=1 2>&1 | tee "$GITHUB_WORKSPACE/evidence/bridge-regression.log"
       - name: Collect browser result
         if: always()
         run: |
@@ -121,7 +121,7 @@ jobs:
           if test -d target/.git; then
             git -C target diff --cached --binary --no-ext-diff --abbrev=8 > evidence/after.diff
             sha256sum evidence/after.diff > evidence/after-sha256.txt
-            echo '1cbf903159ba609f4f84f43c6c1e89032fd37e8ffd961943fde2360f3009fc36  evidence/after.diff' | sha256sum -c
+            echo '6d9f76ebd95492943fb8b02c49ae88a53628241ec820acf33b051c0b00f10569  evidence/after.diff' | sha256sum -c
           fi
       - name: Upload results
         if: always()

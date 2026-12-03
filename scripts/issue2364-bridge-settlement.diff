@@ -1,9 +1,9 @@
 diff --git a/extension/activity-lifecycle.mjs b/extension/activity-lifecycle.mjs
 new file mode 100644
-index 00000000..d723bb5e
+index 00000000..0fdb48cf
 --- /dev/null
 +++ b/extension/activity-lifecycle.mjs
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,150 @@
 +// The service worker owns admission. A transport error does not prove settlement.
 +export function createActivityLifecycle({ readMarker, writeMarker, clearMarker, readReceipt, settleMarker, fetchProof,
 +  id = () => crypto.randomUUID(), now = () => Date.now() }) {
@@ -25,12 +25,13 @@ index 00000000..d723bb5e
 +  async function reconcileMarker(marker) {
 +    if (!marker.proofKey || !Number.isSafeInteger(marker.issuedAt) ||
 +        !Object.hasOwn(marker, 'browserNavigation')) return false;
++    const { proofKey, ...binding } = marker;
 +    const challenge = crypto.randomUUID();
-+    const proof = await fetchProof({ ...marker, challenge });
++    const proof = await fetchProof({ ...binding, challenge });
 +    if (proof?.challenge !== challenge || !['COMPLETED', 'FAILED'].includes(proof.outcome) ||
 +        typeof proof.mac !== 'string' || !/^[0-9a-f]{64}$/.test(proof.mac)) return false;
 +    const encoder = new TextEncoder();
-+    const key = await crypto.subtle.importKey('raw', encoder.encode(marker.proofKey),
++    const key = await crypto.subtle.importKey('raw', encoder.encode(proofKey),
 +      { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
 +    const payload = encoder.encode(JSON.stringify(['activity-settlement-v1', marker.operationId, marker.tab,
 +      marker.documentId, marker.conversation, marker.epoch, marker.browserNavigation, marker.issuedAt,
@@ -603,11 +604,11 @@ index 2a94a609..0e9be379 100644
    ],
 diff --git a/src/main/activity-settlement.ts b/src/main/activity-settlement.ts
 new file mode 100644
-index 00000000..87456997
+index 00000000..64d8526c
 --- /dev/null
 +++ b/src/main/activity-settlement.ts
-@@ -0,0 +1,77 @@
-+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+@@ -0,0 +1,75 @@
++import { createHmac, randomUUID } from 'node:crypto';
 +
 +type Binding = {
 +  operationId: string;
@@ -671,12 +672,10 @@ index 00000000..87456997
 +  function proof(value: unknown) {
 +    const binding = bindingOf(value);
 +    if (!binding) return null;
-+    const { challenge, proofKey } = value as { challenge?: unknown; proofKey?: unknown };
-+    if (typeof challenge !== 'string' || !uuid.test(challenge) ||
-+        typeof proofKey !== 'string' || !uuid.test(proofKey)) return null;
++    const { challenge } = value as { challenge?: unknown };
++    if (typeof challenge !== 'string' || !uuid.test(challenge)) return null;
 +    const entry = entries.get(binding.operationId);
 +    if (!entry?.outcome || entry.retainedUntil! <= now() ||
-+        !timingSafeEqual(Buffer.from(entry.key), Buffer.from(proofKey)) ||
 +        JSON.stringify(fields(entry.binding)) !== JSON.stringify(fields(binding))) return null;
 +    const payload = JSON.stringify(['activity-settlement-v1', ...fields(binding), challenge, entry.outcome]);
 +    return { challenge, outcome: entry.outcome, mac: createHmac('sha256', entry.key).update(payload).digest('hex') };
@@ -788,7 +787,7 @@ index a948c1ec..cb718521 100644
      const approvalReply = (): { approvalAnswer?: NonNullable<ReturnType<typeof approvalAnswerFor>> } => {
        const answer = approvalAnswerFor(id);
 diff --git a/test/bridge.test.ts b/test/bridge.test.ts
-index 95a27c50..9b0f6f0a 100644
+index 95a27c50..4b21535e 100644
 --- a/test/bridge.test.ts
 +++ b/test/bridge.test.ts
 @@ -9,7 +9,7 @@
@@ -828,7 +827,7 @@ index 95a27c50..9b0f6f0a 100644
 +  const tab = 23, epoch = 4, browserNavigation = 8, issuedAt = Date.now();
 +  const proofKey = randomUUID(), challenge = randomUUID();
 +  const binding = { operationId, tab, documentId, conversation, epoch, browserNavigation, issuedAt };
-+  const query = { ...binding, proofKey, challenge };
++  const query = { ...binding, challenge };
 +  const proof = (body: unknown, auth?: string | null) => request('POST', '/activity/settlement', { body, auth });
 +  expect((await proof(query, null)).status).toBe(401);
 +  expect((await proof(query)).status).toBe(409);
@@ -839,7 +838,7 @@ index 95a27c50..9b0f6f0a 100644
 +  expect(reply.headers['x-activity-settled']).toBe(operationId);
 +  expect((await request('GET', path, { activityOperation })).status).toBe(409);
 +  for (const altered of [{ tab: 24 }, { documentId: randomUUID() }, { epoch: 3 }, { browserNavigation: 7 },
-+    { conversation: randomUUID() }, { operationId: randomUUID() }, { proofKey: randomUUID() }]) {
++    { conversation: randomUUID() }, { operationId: randomUUID() }, { challenge: 'not-a-nonce' }]) {
 +    expect((await proof({ ...query, ...altered })).status).toBe(409);
 +  }
 +  const payload = JSON.stringify(['activity-settlement-v1', operationId, tab, documentId, conversation, epoch,
@@ -1232,10 +1231,10 @@ index 00000000..928ce006
 +main().catch(error => { console.error(error); process.exitCode = 1; });
 diff --git a/test/patchpilot-activity-lifecycle.test.mjs b/test/patchpilot-activity-lifecycle.test.mjs
 new file mode 100644
-index 00000000..a7e2f17c
+index 00000000..47c18764
 --- /dev/null
 +++ b/test/patchpilot-activity-lifecycle.test.mjs
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,215 @@
 +import assert from 'node:assert/strict';
 +import { test } from 'node:test';
 +import { createActivitySettlementLedger } from '../src/main/activity-settlement.ts';
@@ -1307,7 +1306,7 @@ index 00000000..a7e2f17c
 +  operation.settle('FAILED');
 +  operation.settle('COMPLETED');
 +  assert.equal(ledger.proof(proof).outcome, 'FAILED');
-+  assert.equal(ledger.proof({ ...proof, proofKey: crypto.randomUUID() }), null);
++  assert.equal(ledger.proof({ ...proof, challenge: 'not-a-nonce' }), null);
 +  const restarted = createActivitySettlementLedger(() => time);
 +  assert.equal(restarted.admit(request, 'a', '4'), null);
 +  assert.equal(restarted.proof(proof), null);
@@ -1330,6 +1329,7 @@ index 00000000..a7e2f17c
 +    },
 +    fetchProof: async query => {
 +      attempts++;
++      assert.equal(Object.hasOwn(query, 'proofKey'), false, 'the proof lookup must not disclose the signing key');
 +      const proof = ledger.proof(query);
 +      if (mode === 'forged') return { ...proof, mac: '0'.repeat(64) };
 +      if (mode === 'mismatched') return ledger.proof({ ...query, browserNavigation: 8 });
