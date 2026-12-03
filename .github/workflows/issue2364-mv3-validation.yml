@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   browser:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -35,34 +35,78 @@ jobs:
           printf '%s\n' 'candidate commit 57a36e0cfed2b7a1b65480ac88ec40a5f9812763' > evidence/provenance.txt
           uname -a >> evidence/provenance.txt
       - name: Install pinned test driver
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/issue2364-browsers
         run: |
           set -euo pipefail
           mkdir -p driver
           npm install --prefix driver --no-save --ignore-scripts --no-audit --no-fund playwright@1.65.1
-          docker pull mcr.microsoft.com/playwright:v1.65.1-noble
-          docker image inspect --format '{{.Id}}' mcr.microsoft.com/playwright:v1.65.1-noble >> evidence/provenance.txt
-      - name: Run isolated browser suite
+          node driver/node_modules/playwright/cli.js install --with-deps chromium
+          test "$(node -p "require('./driver/node_modules/playwright-core/package.json').version")" = 1.65.1
+          test "$(node -p "require('./driver/node_modules/playwright-core/browsers.json').browsers.find(b => b.name === 'chromium').revision")" = 1255
+          test -x "$PLAYWRIGHT_BROWSERS_PATH/chromium-1255/chrome-linux64/chrome"
+          "$PLAYWRIGHT_BROWSERS_PATH/chromium-1255/chrome-linux64/chrome" --version >> evidence/provenance.txt
+      - name: Prepare dedicated test user and network namespace
         shell: bash
         run: |
           set -euo pipefail
-          chmod a+rwx evidence
-          set +e
-          timeout -k 10s 600s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 --memory 2g --memory-swap 2g --pids-limit 256 --cpus 2 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m --shm-size 256m -e HOME=/tmp -e PATCHPILOT_PLAYWRIGHT=/driver/node_modules/playwright -e PATCHPILOT_CLOCK=/controller/scripts/issue2364_fake_clock.cjs -v "$PWD/driver:/driver:ro" -v "$PWD/controller:/controller:ro" -v "$PWD/target:/target:ro" -v "$PWD/evidence:/evidence" mcr.microsoft.com/playwright:v1.65.1-noble bash -c 'set -o pipefail; node --test /target/test/patchpilot-activity-gate.test.cjs /target/test/patchpilot-activity-lifecycle.test.mjs && node /target/test/patchpilot-activity-integration.cjs /evidence/browser' > evidence/run.log 2>&1
-          result=$?
-          set -e
-          echo "$result" > evidence/exit-code.txt
-          cat evidence/run.log
-          exit "$result"
+          sudo useradd --no-create-home --shell /usr/sbin/nologin patchpilot-browser
+          sudo install -d -m 0755 /opt/issue2364 /opt/issue2364/target/test
+          sudo cp -r driver target/extension /opt/issue2364/
+          sudo mv /opt/issue2364/extension /opt/issue2364/target/
+          sudo cp -r "$RUNNER_TEMP/issue2364-browsers" /opt/issue2364/browsers
+          sudo cp target/test/patchpilot-activity-* /opt/issue2364/target/test/
+          sudo install -m 0644 controller/scripts/issue2364_fake_clock.cjs controller/scripts/issue2364-mv3-smoke.cjs /opt/issue2364/
+          sudo install -m 0755 "$(command -v node)" /opt/issue2364/node
+          sudo install -d -m 0700 -o patchpilot-browser /opt/issue2364/output
+          sudo ip netns add issue2364
+          sudo ip -n issue2364 link set lo up
+          test "$(sudo ip -n issue2364 -o link show | wc -l)" = 1
+          test -z "$(sudo ip -n issue2364 route show default)"
+          {
+            cat /etc/os-release
+            sysctl kernel.unprivileged_userns_clone user.max_user_namespaces
+            sudo ip -n issue2364 -o address show
+            id patchpilot-browser
+          } >> evidence/provenance.txt
+          cat > "$RUNNER_TEMP/issue2364-run" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd /opt/issue2364
+          exec timeout -k 10s 600s sudo ip netns exec issue2364 setpriv --reuid=patchpilot-browser --regid=patchpilot-browser --clear-groups --no-new-privs env -i PATH=/usr/bin:/bin HOME=/opt/issue2364/output PLAYWRIGHT_BROWSERS_PATH=/opt/issue2364/browsers PATCHPILOT_PLAYWRIGHT=/opt/issue2364/driver/node_modules/playwright PATCHPILOT_CLOCK=/opt/issue2364/issue2364_fake_clock.cjs DEBUG=pw:browser /opt/issue2364/node "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/issue2364-run"
+      - name: Verify blank-profile sandbox
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/issue2364-run" issue2364-mv3-smoke.cjs /opt/issue2364/output blank 2>&1 | tee evidence/blank-profile.log
+      - name: Verify MV3 worker IPC
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/issue2364-run" issue2364-mv3-smoke.cjs /opt/issue2364/output mv3 2>&1 | tee evidence/mv3-smoke.log
+      - name: Run exact candidate suite
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/issue2364-run" --test target/test/patchpilot-activity-gate.test.cjs target/test/patchpilot-activity-lifecycle.test.mjs 2>&1 | tee evidence/focused.log
+          "$RUNNER_TEMP/issue2364-run" target/test/patchpilot-activity-integration.cjs /opt/issue2364/output/browser 2>&1 | tee evidence/run.log
+      - name: Collect browser result
+        if: always()
+        run: |
+          if sudo test -f /opt/issue2364/output/browser/result.json; then
+            sudo cat /opt/issue2364/output/browser/result.json > evidence/browser-result.json
+          fi
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: issue2364-mv3-validation
+          name: issue2364-mv3-sandbox-validation
           path: |
             evidence/run.log
             evidence/provenance.txt
-            evidence/exit-code.txt
             evidence/applied.diff
-            evidence/browser/result.json
+            evidence/blank-profile.log
+            evidence/mv3-smoke.log
+            evidence/focused.log
+            evidence/browser-result.json
           if-no-files-found: warn
           retention-days: 7
