@@ -58,6 +58,11 @@ jobs:
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: issue2364-mv3-validation
-          path: evidence/
+          path: |
+            evidence/run.log
+            evidence/provenance.txt
+            evidence/exit-code.txt
+            evidence/applied.diff
+            evidence/browser/result.json
           if-no-files-found: warn
           retention-days: 7
