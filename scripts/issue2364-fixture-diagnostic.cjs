@@ -306,6 +306,25 @@ async function main() {
       assert.equal((await command(page, 'ipc', { ...message, type: 'activity' })).ok, false);
       return { cancellation: 'SETTLED', duplicateRejected: true };
     });
+    await check('another Chrome tab cannot cancel an owned operation', async page => {
+      const other = await tab();
+      try {
+        await page.bringToFront();
+        const identity = {conversationId: A, navigationEpoch: 0, activityEpoch: 0};
+        const reservation = await command(page, 'ipc', {type: 'activity_reserve', ...identity});
+        assert.equal(reservation.ok, true);
+        const message = {type: 'activity_cancel', ...identity, operationId: reservation.operationId,
+          cancellationId: 'aaaaaaaa-3333-3333-3333-333333333333'};
+        const denied = await command(other, 'ipc', message);
+        console.log(JSON.stringify({ts:Date.now(),event:'alternate_sender_cancel',operationId:reservation.operationId,reply:denied}));
+        assert.equal(denied.error, 'activity_cancellation_mismatch');
+        const ack = await command(page, 'ipc', message);
+        assert.deepEqual(ack, {ok:true,state:'SETTLED',operationId:reservation.operationId,cancellationId:message.cancellationId});
+        return {differentSenderRejected: true, ownerCancellation: ack.state, operationId: reservation.operationId};
+      } finally {
+        await other.close();
+      }
+    });
     await check('MV3 restart cannot reopen a tab with unresolved activity', async page => {
       activity = 'pending';
       pending = null;
@@ -325,9 +344,18 @@ async function main() {
         console.log(JSON.stringify({ts:Date.now(),event:'worker_marker_before',...before}));
         assert.ok(before.marker?.operationId, 'worker must persist an active operation marker');
         const stopped = new Promise(resolve => worker.once('close', resolve));
-        await cdp.send('ServiceWorker.enable');
-        await cdp.send('ServiceWorker.stopAllWorkers');
-        const closed = await Promise.race([stopped.then(() => true), delay(5000).then(() => false)]);
+        const internals = await context.newPage();
+        try {
+          await internals.goto('chrome://serviceworker-internals/', {waitUntil:'domcontentloaded'});
+          const extensionId = new URL(worker.url()).hostname;
+          const entry = internals.locator('.serviceworker-registration').filter({hasText: extensionId});
+          await entry.waitFor({timeout:10000});
+          const stop = entry.getByRole('button', {name:'Stop', exact:true});
+          await stop.click({timeout:10000});
+        } finally {
+          await internals.close();
+        }
+        const closed = await Promise.race([stopped.then(() => true), delay(10000).then(() => false)]);
         console.log(JSON.stringify({ts:Date.now(),event:'worker_stop_observed',closed}));
         assert.equal(closed, true, 'Chrome must close the MV3 worker before recovery is checked');
       } finally { await cdp.detach(); }
@@ -337,6 +365,15 @@ async function main() {
       });
       console.log(JSON.stringify({ts:Date.now(),event:'worker_recovery_reply',reply,activityCount,count}));
       assert.equal(reply.error, 'activity_unknown_blocked');
+      const restarted = await context.waitForEvent('serviceworker', { timeout: 10000 }).catch(() =>
+        context.serviceWorkers().find(current => current.url() === worker.url() && current !== worker));
+      assert.ok(restarted && restarted !== worker, 'a different MV3 worker instance must be observed');
+      const marker = await restarted.evaluate(async () => {
+        const all = await chrome.storage.session.get(null);
+        return Object.entries(all).filter(([key]) => key.startsWith('activityOperation:'));
+      });
+      console.log(JSON.stringify({ts:Date.now(),event:'worker_restart_observed',url:restarted.url(),markers:marker}));
+      assert.ok(marker.some(([, value]) => value?.operationId), 'unresolved marker must survive worker restart');
       assert.equal(activityCount, count);
       await command(page, 'clock', 30001);
       // The old content guard may remain pending. Keep the attached catch until page teardown.
