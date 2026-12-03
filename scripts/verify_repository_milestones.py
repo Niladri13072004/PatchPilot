@@ -19,8 +19,9 @@ BASE = "8dd8db4fd757ceafa867fc97b789a072d741bc78"
 PATCH = "312392a21a3c3e5857988cf55a0746fc587c43894af99bf8bb45834c718215e6"
 TARGET = "patchpilot/ast_engine.py"
 TESTS = "tests/test_ast_engine.py"
+REPRODUCER = "namespace-reexport"
 CASES = (
-    {"id": "namespace-reexport", "path": TESTS, "covers": [TARGET], "required": True},
+    {"id": REPRODUCER, "path": TESTS, "covers": [TARGET], "required": True},
     {"id": "existing-reexports", "path": TESTS, "covers": [], "required": False},
     {"id": "existing-import-bindings", "path": TESTS, "covers": [], "required": False},
     {"id": "inventory-controls", "path": "tests/test_repository_inventory.py", "covers": [], "required": False},
@@ -46,7 +47,7 @@ print(json.dumps({'paths': paths, 'facts': facts, 'commit':commit,
 """
 
 PROBES = {
-    "namespace-reexport": """
+    REPRODUCER: """
 from patchpilot.ast_engine import parse_file
 result = parse_file('src/index.ts', "export * as tools from './tools';")
 if result['parse_status'] != 'ok':
@@ -79,7 +80,7 @@ print(json.dumps({'commit':commit, 'applied_diff_sha256': hashlib.sha256(before.
 
 def probe_for(case):
     prefix = "import sys\nsys.path[:0] = ['/work/repo', '/work/repo/tests']\n"
-    if case == "namespace-reexport":
+    if case == REPRODUCER:
         return prefix + PROBES[case]
     return prefix + (
         "import unittest\n"
@@ -140,8 +141,9 @@ def replay(sandbox, bundle, candidate):
     normalized = staged["applied_diff_sha256"]
     plan = select_tests({"files": [{"path":path} for path in staged["paths"]]}, staged["facts"], [TARGET], CASES)
     report.update(applied_diff_sha256=normalized, test_plan=plan, test_plan_sha256=sha256(canonical_json(plan)))
-    stages = [("BASELINE", "namespace-reexport", False)]
-    stages += [("POST_PATCH" if case["required"] else "REGRESSION", case["id"], True) for case in plan["selected"]]
+    stages = [("BASELINE", REPRODUCER, False)]
+    stages += [("POST_PATCH" if case["id"] == REPRODUCER else "REGRESSION", case["id"], True)
+               for case in plan["selected"]]
     verdict, reason = "VERIFIED", "REPRODUCED_AND_FIXED"
     for stage, case, patched in stages:
         outcome = run(stage, RUN_CASE, patched=patched, probe=probe_for(case))
@@ -154,7 +156,7 @@ def replay(sandbox, bundle, candidate):
         if outcome["applied_diff_sha256"] != (normalized if patched else None):
             return {**report, "verdict":"INCONCLUSIVE", "reason":"DIFF_PROVENANCE_MISMATCH"}
         code = outcome["test_exit_code"]
-        if case == "namespace-reexport":
+        if case == REPRODUCER:
             if code != 0 or outcome["stderr"] or outcome["stdout"].strip() not in {"True", "False"}:
                 return {**report, "verdict":"INCONCLUSIVE", "reason":"REPRODUCER_EXECUTION_FAILED"}
             expected = "True" if patched else "False"
