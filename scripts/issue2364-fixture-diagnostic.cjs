@@ -106,6 +106,7 @@ async function main() {
     await context.route('**/*', route => {
       const url = new URL(route.request().url());
       console.log(JSON.stringify({ts:Date.now(),event:'route_intercept',url:url.origin+url.pathname,navigation:route.request().isNavigationRequest(),serviceWorker:!!route.request().serviceWorker()}));
+      if (route.request().serviceWorker() && url.origin === 'http://127.0.0.1:8765') return route.continue();
       if (url.hostname !== 'chatgpt.com' || !route.request().isNavigationRequest()) return route.abort();
       return route.fulfill({ contentType: 'text/html', body: '<!doctype html><main>Unable to load conversation <button type="button">Retry</button></main>' });
     });
