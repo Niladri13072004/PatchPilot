@@ -217,8 +217,12 @@ class WorkerLifecycleTests(unittest.TestCase):
             archive = git("archive", "--format=tar.gz", "--prefix=fixture/", commit)
             session = self.queue(base=commit, title="Retry decision fails")
             lease, authorization = self.store.claim(self.worker)
-            with patch.dict(os.environ, {"PATCHPILOT_WORKSPACE_ROOT": str(root / "workspaces")}), +                    patch("patchpilot.workspace.GitHubClient._read_json", side_effect=[
-                        {"sha": commit, "tree": {"sha": tree}}, {"sha": tree, "truncated": False, "tree": entries}]), +                    patch("patchpilot.workspace.build_opener") as opener:
+            with (
+                patch.dict(os.environ, {"PATCHPILOT_WORKSPACE_ROOT": str(root / "workspaces")}),
+                patch("patchpilot.workspace.GitHubClient._read_json", side_effect=[
+                    {"sha": commit, "tree": {"sha": tree}}, {"sha": tree, "truncated": False, "tree": entries}]),
+                patch("patchpilot.workspace.build_opener") as opener,
+            ):
                 opener.return_value.open.return_value = io.BytesIO(archive)
                 outcome = run_job(self.store, lease, authorization, None)
             self.assertEqual(outcome, (None, None, "REPOSITORY_REPAIR_NOT_SUPPORTED"))
@@ -260,7 +264,7 @@ from patchpilot.workspace import WorkspaceManager, workspace_lock
 root, session, attempt = Path(sys.argv[1]), UUID(sys.argv[2]), UUID(sys.argv[3])
 manager = WorkspaceManager(root)
 path = manager._path(session, attempt)
-with workspace_lock(root, session, attempt):
+with workspace_lock(manager.root, session, attempt):
     manager._ownership(path).mkdir()
     path.mkdir()
     (path / 'archive.tar.gz').write_bytes(b'interrupted')
