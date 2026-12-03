@@ -1,6 +1,8 @@
 name: Issue 2364 isolated MV3 validation
 on:
   workflow_dispatch:
+  push:
+    branches: [ci/issue-2364-mv3-validation]
 permissions:
   contents: read
 jobs:
