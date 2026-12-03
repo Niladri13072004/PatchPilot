@@ -344,6 +344,16 @@ async function main() {
         console.log(JSON.stringify({ts:Date.now(),event:'worker_marker_before',...before}));
         assert.ok(before.marker?.operationId, 'worker must persist an active operation marker');
         const stopped = new Promise(resolve => worker.once('close', resolve));
+        const destroyedTargets = new Set();
+        cdp.on('Target.targetDestroyed', event => {
+          destroyedTargets.add(event.targetId);
+          console.log(JSON.stringify({ts:Date.now(),event:'target_destroyed',targetId:event.targetId}));
+        });
+        cdp.on('Target.targetCreated', event => {
+          if (event.targetInfo.type === 'service_worker')
+            console.log(JSON.stringify({ts:Date.now(),event:'target_created',targetId:event.targetInfo.targetId,url:event.targetInfo.url}));
+        });
+        await cdp.send('Target.setDiscoverTargets', {discover:true});
         const internals = await context.newPage();
         try {
           await internals.goto('chrome://serviceworker-internals/', {waitUntil:'domcontentloaded'});
@@ -355,9 +365,13 @@ async function main() {
         } finally {
           await internals.close();
         }
-        const closed = await Promise.race([stopped.then(() => true), delay(10000).then(() => false)]);
-        console.log(JSON.stringify({ts:Date.now(),event:'worker_stop_observed',closed}));
-        assert.equal(closed, true, 'Chrome must close the MV3 worker before recovery is checked');
+        const closed = await Promise.race([stopped.then(() => true), delay(5000).then(() => false)]);
+        const { targetInfos: afterTargets } = await cdp.send('Target.getTargets');
+        const absent = !afterTargets.some(target => target.targetId === liveWorker.targetId);
+        console.log(JSON.stringify({ts:Date.now(),event:'worker_stop_observed',closed,absent,
+          destroyed:destroyedTargets.has(liveWorker.targetId),remaining:afterTargets.filter(target => target.type === 'service_worker')}));
+        assert.ok(destroyedTargets.has(liveWorker.targetId) && absent,
+          'Chrome must report the original worker target destroyed and absent before recovery');
       } finally { await cdp.detach(); }
       const count = activityCount;
       const reply = await command(page, 'ipc', {
