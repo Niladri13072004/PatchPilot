@@ -164,6 +164,7 @@ def evaluate_repair(
     attempt_id: str | None = None,
     on_attempt: Callable[[Attempt, bytes], None] = lambda attempt, diff: None,
     read_attempt: Callable[[Attempt], bytes] | None = None,
+    existing_candidate: str | None = None,
 ) -> tuple[dict, bytes]:
     revision = load_revision()
     source, profile = revision.source, revision.profile
@@ -179,7 +180,7 @@ def evaluate_repair(
     if baseline.status not in {"PASSED", "FAILED"}:
         raise SandboxError("The discovery baseline did not produce a valid observation")
     stage("PROPOSING_PATCH")
-    proposal = propose({
+    proposal = {"unified_diff": existing_candidate, "model": "retained-candidate"} if existing_candidate is not None else propose({
         "issue": profile["issue"],
         "suspect": symbol,
         "source_excerpt": source,
@@ -204,7 +205,7 @@ def evaluate_repair(
         "operational_status": "COMPLETED",
         "verdict": final_verdict,
         "reason": reason,
-        "provider": "OpenRouter",
+        "provider": "OpenRouter" if existing_candidate is None else "retained",
         "model": proposal["model"] if safe_model_id(proposal["model"]) else "withheld",
         "provider_response_id": proposal.get("provider_response_id"),
         "attempt": asdict(attempt),
