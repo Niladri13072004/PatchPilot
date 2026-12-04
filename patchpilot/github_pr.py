@@ -381,9 +381,16 @@ def reviews(client, policy, number):
     repository(client, policy)
     pr = managed_pr(client, policy, number)
     rows = _review_rows(client, policy, number)
+    comments = client.request(policy.api + f"/pulls/{number}/comments?per_page=100")
+    if len(comments) >= 100:
+        raise PublicationError("The inline review response exceeded the bounded page")
     return {"head_sha":pr["head"]["sha"], "mergeable_state":pr["mergeable_state"],
             "reviews":[{"author":item["user"]["login"], "state":item["state"], "commit_sha":item["commit_id"],
-                        "body":item["body"], "url":item["html_url"]} for item in rows]}
+                        "body":item["body"], "url":item["html_url"]} for item in rows],
+            "inline_comments":[{"author":item["user"]["login"], "review_id":item["pull_request_review_id"],
+                               "commit_sha":item["original_commit_id"], "path":item["path"],
+                               "line":item.get("original_line"), "body":item["body"], "url":item["html_url"]}
+                              for item in comments]}
 
 
 def merge_readiness(client, policy, number, run_id):

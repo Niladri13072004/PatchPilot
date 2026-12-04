@@ -83,11 +83,16 @@ class GitHubPRTests(unittest.TestCase):
             self.managed(),
             [{"user":{"login":"reviewer"}, "state":"CHANGES_REQUESTED", "commit_id":"c" * 40,
               "body":"Keep existing controls.", "html_url":"https://github.com/review"}],
+            [{"user":{"login":"reviewer"}, "pull_request_review_id":8, "original_commit_id":"c" * 40,
+              "path":"cartons.py", "original_line":4, "body":"Consider the zero case.",
+              "html_url":"https://github.com/comment"}],
         ]
         with patch("patchpilot.github_pr.repository"):
             result = reviews(client, self.policy, 2)
         self.assertEqual(result["reviews"][0]["commit_sha"], "c" * 40)
         self.assertEqual(result["reviews"][0]["state"], "CHANGES_REQUESTED")
+        self.assertEqual(result["inline_comments"][0]["commit_sha"], "c" * 40)
+        self.assertEqual(result["inline_comments"][0]["line"], 4)
 
     def test_revision_fast_forwards_then_dispatches_for_exact_head(self):
         client = Mock(spec=GitHubPRClient)
