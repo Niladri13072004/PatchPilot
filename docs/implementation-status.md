@@ -1,5 +1,120 @@
 # Implementation status
 
+## Repository Intelligence v2 — RI-4
+
+Schema v2 now includes optional `repository_context` with independently reported test-discovery and documentation coverage. Discovery combines supported filename conventions with bounded Python declarations and static JavaScript and TypeScript test registration sites. Source mappings refer to verified module and call edges in the same report. The worker reconstructs mappings from validated graph data and checks test and documentation digests against its authorized workspace. Mapping is advisory and the execution profile still determines mandatory tests.
+
+Documentation evidence retains approved file paths, digests, line numbers, and fixed topic labels for README, contributor, instruction, architecture, and ADR files. Code fences, literal titles, raw headings, prose, and commands do not enter the report. Studio displays actual session-bound project, symbol, relationship, test, and document evidence through the existing snapshot API. It shows unresolved relationships and incomplete or unavailable coverage, and uses pinned source references. [Capability matrix](../README.md#ri-4-capability-matrix)
+
+### RI-4 verification
+
+| Environment | Discovered | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: | --- |
+| Windows workspace, SQLite | 193 | 166 | 0 | 27 (17 Linux confinement and worker, 7 physical Linux Docker, 3 PostgreSQL) |
+| Ubuntu 24.04 CI, SQLite | 149 | 140 | 0 | 9 (5 physical Docker, 2 PostgreSQL, 2 Windows) |
+| Ubuntu 24.04 CI, disposable PostgreSQL and physical Docker | 149 | 147 | 0 | 2 (Windows only) |
+| Windows Studio with local SQLite and pinned Chromium | 7 | 7 | 0 | 0 |
+| Ubuntu 24.04 CI, Studio with local SQLite and pinned Chromium | 7 | 7 | 0 | 0 |
+
+Backend suites used `python -B -m unittest discover -s tests -v`. Both Linux jobs passed the Python, JavaScript, TypeScript, and mixed-repository fixtures with real filesystem confinement. The companion run passed 32 of 34 filesystem and AST tests, all 22 SQLite lifecycle tests, and 48 of 50 PostgreSQL lifecycle tests. Its two Windows skips and two physical-runtime skips were exercised in the corresponding full jobs. [Integrated CI at `4e4ec55`](https://github.com/Niladri13072004/PatchPilot/actions/runs/47310477172) · [Companion Linux run](https://github.com/Niladri13072004/PatchPilot/actions/runs/47310484782)
+
+The Studio browser suite used Playwright 1.65.1. The new case opened a real SQLite-backed session, checked the persisted session and target IDs, exercised the source-to-test lookup and graph, and verified that a documentation link pointed to the pinned file and line. It also distinguished graph collection from edge resolution and checked that document files outside AST scope retained their documentation evidence. Linux seeded the report through the confined worker. Windows supplied trusted synthetic file input to the same parser, worker, and store. The Windows production reader still fails closed. Studio passed type checking, lint, and the Windows production build. Earlier setup attempts exposed missing pinned dependencies in the CI checkout and occupied local test ports. The final runs used the lockfile dependencies and fresh loopback ports. [Studio screenshot evidence](https://github.com/Niladri13072004/PatchPilot/actions/runs/47310477172/artifacts/15828209926)
+
+The approved repair independently replayed in physical Docker and returned `VERIFIED REPRODUCED_AND_FIXED`. Issue #2364 session `6731d342-ac80-4866-b44c-098c90a9a69f` analyzed `extension/content.js` at `7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec`. It retained 2,510 symbols and ranked `appAllowsHistoryRetry` first at line 13083. Test discovery and documentation were partial for that single-file scope. The stored report checksum `0ebb328a779926d57ac6324d49bbf34de6699f162396470da49c2ed0f622e4d5` matched independent recomputation. The issue workflow revalidated the approved six-scenario artifact without rerunning the extension browser harness. [Session and physical Docker evidence](https://github.com/Niladri13072004/PatchPilot/actions/runs/47310477172/artifacts/15828936388)
+
+## Repository Intelligence v2 — RI-3
+
+Schema v2 now includes stable declaration and scope IDs and an optional persisted relationship graph. Module, export, and call edges carry source positions, digests, and explicit resolution status. Resolved TypeScript aliases additionally bind to parsed `tsconfig.json` evidence. Graph publication uses the authorized snapshot, existing session and lease checks, and the version 2 report checksum. Reverse indexes are derived from validated forward edges. The session exposes both directions, and localization candidates can reference their symbol and caller-edge IDs.
+
+Static resolution covers shadow-aware lexical calls, supported ESM default and named exports, named and star re-exports, namespace imports, bounded local TypeScript aliases, and a conservative CommonJS subset. Type-only references stay distinguishable from runtime targets. Python retains its module edges and adds simple same-file lexical call relationships. Dynamic invocation, reflective mutation, missing sources, and ambiguous bindings remain explicit. Reverse impact is bounded and cycle-safe. The independent graph budget preserves usable syntax evidence when relationship collection is partial. [Capability matrix](../README.md#ri-3-capability-matrix)
+
+### RI-3 verification
+
+| Environment | Discovered | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: | --- |
+| Windows workspace, SQLite | 188 | 161 | 0 | 27 (17 Linux confinement and worker, 7 physical Linux Docker, 3 PostgreSQL) |
+| Ubuntu 24.04 CI, SQLite | 144 | 135 | 0 | 9 (5 physical Docker, 2 PostgreSQL, 2 Windows) |
+| Ubuntu 24.04 CI, disposable PostgreSQL and physical Docker | 144 | 142 | 0 | 2 (Windows only) |
+
+Each full suite ran `python -B -m unittest discover -s tests -v` in its checkout. The Windows workspace and dedicated CI branch carry different historical tests. The final local suite took 86.068 seconds. An earlier 187-test Windows run took 1,816.975 seconds and failed one coverage-bucket assertion after a malformed fixture was classified as truncated. The individual test and final full suite passed with the same production parser limits. Both Linux jobs passed the graph goldens against the real confined reader, the RI-1 and RI-2 fixtures, and the session-bound graph checks. The physical Docker replay returned `VERIFIED REPRODUCED_AND_FIXED`. [Full CI at `fa48793`](https://github.com/Niladri13072004/PatchPilot/actions/runs/47304055784)
+
+The companion Linux run passed 32 of 34 filesystem and AST tests with two Windows-only skips, all 21 SQLite lifecycle tests, and 47 of 49 PostgreSQL lifecycle tests. The full Docker run exercised both physical worker tests skipped by the companion job. [Linux filesystem and lifecycle CI](https://github.com/Niladri13072004/PatchPilot/actions/runs/47304066529)
+
+Issue #2364 session `4a511274-e077-44ce-9fde-ad66ae0a88a7` analyzed `extension/content.js` at `7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec`. All 2,510 symbols had distinct IDs. `appAllowsHistoryRetry` still ranked first at line 13083. AST coverage was complete for the admitted file. The graph reached its per-file cap at 1,600 call sites and was partial, with 441 resolved calls, 1,092 dynamic unresolved calls, and 67 unresolved bindings. Independent recomputation matched the reverse indexes and report SHA-256 `af7f43f4cdea3707a132562899959c4a77d6ecda105c20050a0920abc5d46e7e`. This run revalidated the existing six-scenario reproduction artifact from `47258228093` and ran fresh pinned static analysis. Chromium execution was outside the RI-3 run. [Persisted graph and Docker verification evidence](https://github.com/Niladri13072004/PatchPilot/actions/runs/47304055784/artifacts/15824768257)
+
+## Repository Intelligence v2 — RI-2
+
+The authorized worker persists project intelligence as an additive section of schema v2. Analysis detects manifest roots, regular Python packages, declared npm/Yarn and uv workspace membership, source languages, known framework and tool declarations, source entry points, build targets, and test conventions. Every detected project, framework, build target, and workspace carries a repository-relative evidence file and field. The version 2 report checksum includes the new section. The existing API endpoints, response wrapper, and database schema are unchanged.
+
+The confined inventory supplies Python source and only three approved metadata formats to the existing time-, memory-, and output-limited parser child. Python extraction uses the standard library AST and emits declarations, locations, identifier-only signatures, and import facts. The worker checks metadata digests and referenced paths against the verified snapshot before writing. Synthetic command bodies, dependency URLs, package names, and source literals are covered by persistence regressions. Repository commands, imports, and test discovery hooks are never run by the analyzer.
+
+AST coverage and project-intelligence coverage are separate. A metadata-only snapshot keeps empty AST coverage. An authorized single-file snapshot can have complete AST coverage and unresolved project boundaries. Unsupported shapes and malformed or truncated metadata are visible through coverage and reason codes. Workspace membership supports exact roots and one whole `*` segment. Conditional package exports, configuration inheritance, dynamic Python metadata, and unresolved Python imports require further analysis. Windows still rejects native workspace traversal. [Capability matrix](../README.md#ri-2-capability-matrix)
+
+### RI-2 verification
+
+| Environment | Discovered | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: | --- |
+| Windows workspace, Python 3.13.9 and SQLite | 182 | 155 | 0 | 27 (17 Linux confinement and worker, 7 physical Linux Docker, 3 PostgreSQL) |
+| Ubuntu 24.04 CI, SQLite | 138 | 129 | 0 | 9 (5 physical Docker, 2 PostgreSQL, 2 Windows) |
+| Ubuntu 24.04 CI, disposable PostgreSQL and physical Docker | 138 | 136 | 0 | 2 (Windows only) |
+
+Each suite ran `python -B -m unittest discover -s tests -v` in its checkout. Windows and the dedicated CI branch carry different sets of historical tests. Windows passed its fail-closed assertions. Both Linux jobs validated all four golden fixtures with the confined reader and persisted Python AST and project facts through the leased worker. The physical Docker job independently replayed the approved repair and returned `VERIFIED REPRODUCED_AND_FIXED`. [Full CI at `7dce205`](https://github.com/Niladri13072004/PatchPilot/actions/runs/47296124697)
+
+The companion run used Ubuntu 24.04.5, Linux `7.0.0-1018-aws`, ext4 for the workspace and `/tmp`, and Python 3.12.3. Its filesystem and AST suite passed 32 of 34 tests with two Windows-only skips. The focused SQLite lifecycle run passed all 20 and the PostgreSQL run passed 46 of 48 with two physical-runtime skips covered by the full Docker job. [Independent Linux security run](https://github.com/Niladri13072004/PatchPilot/actions/runs/47296132372)
+
+Issue #2364 session `908c2af0-190e-4afb-a190-c7fae72ca54d` analyzed `extension/content.js` at `7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec`. It persisted 2,510 symbols and ranked `appAllowsHistoryRetry` first at line 13083. The report had complete AST coverage for the authorized file and unresolved project boundaries. The recomputed report checksum matched `28d41076ca1a78438ceaedc272e783fe80db174df7a128a51b22578e68ec7a9b`. The session revalidated the six scenarios from approved reproduction run `47258228093`. This RI-2 run exercised fresh static analysis without rerunning the browser harness. [Persisted analysis and physical repair evidence](https://github.com/Niladri13072004/PatchPilot/actions/runs/47296124697/artifacts/15822525105)
+
+## Repository Intelligence v2 — RI-1
+
+Version 2 reports distinguish coverage from the operational state of a worker. The inventory tracks parsed, skipped, unsupported, failed, and truncated entries. Empty and unsupported snapshots fail with an explicit coverage outcome. Depth, file-count, time, parser-resource, and output limits produce partial evidence. Unvisited descendants cannot be counted individually. Complete coverage means that the supported source in the admitted scope was parsed. It does not imply complete module resolution.
+
+Persisted syntax facts retain source locations, approved paths, identifiers, and resolution status. Signatures and guard conditions contain identifier terms instead of source slices. Literal initializer values, unbound module strings, and arbitrary report fields are discarded. The parser applies its process memory limit before importing Tree-sitter or reading input. The controller streams stdout and stderr with 4 MiB and 16 KiB limits. The aggregate analysis is capped at 4 MiB and a summary replaces details that exceed it.
+
+The store checks the live lease and the authorized workspace identity before publication. It validates successful file hashes and checks complete reports against the verified source inventory. A checksum binds the result to its session, target, base commit, job, generation, and workspace attempt. Repeating the same publication is idempotent after localization, and a conflicting or stale write is rejected. The checksum detects report mismatches on read. It is not a signature against a database administrator.
+
+Session URLs and the response wrapper are unchanged. Old rows are read through a metadata-only version 1 projection with unknown coverage. They keep their existing expiry and are not rewritten. New localization and trusted retained-analysis replay require v2 evidence. Named default bindings and type-only declarations are represented. CommonJS references are marked unresolved. An incomplete dependency analysis retains the approved test catalog or fails if that catalog cannot fit the existing budget.
+
+### RI-1 verification
+
+| Environment | Discovered | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: | --- |
+| Windows workspace, SQLite | 174 | 150 | 0 | 24 (14 Linux confinement, 7 physical Linux Docker, 3 PostgreSQL) |
+| Linux CI, SQLite | 130 | 121 | 0 | 9 (5 physical Docker, 2 PostgreSQL, 2 Windows) |
+| Linux CI, disposable PostgreSQL and physical Docker | 130 | 128 | 0 | 2 (Windows only) |
+
+Each job ran `python -B -m unittest discover -s tests -v` from its checkout. The Windows workspace and the dedicated CI branch carry different sets of historical tests. Both Windows fail-closed tests passed on Windows. Linux CI exercised actual filesystem confinement, parser budgets, report sanitation and lease fencing. The physical Docker replay also returned `VERIFIED REPRODUCED_AND_FIXED` for the separately approved PatchPilot repair. [RI-1 CI run at `4d71462`](https://github.com/Niladri13072004/PatchPilot/actions/runs/47272368598)
+
+The live Issue #2364 analysis on base `7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec` completed for session `668e6325-dc94-4af7-b728-6f04fba176ed`. The persisted v2 report recorded one parsed file, `extension/content.js`, and 2,510 symbols. `appAllowsHistoryRetry` ranked first. Recomputing the exported report checksum matched `04a879a84c3bf9ff93b63c9b5737919b17f35b250f30907c7d37cebf7cce800f`. This acceptance covers the authorized pinned file. [Analysis and sandbox evidence artifact](https://github.com/Niladri13072004/PatchPilot/actions/runs/47272368598/artifacts/15811273035)
+
+## Fork candidate revalidation and isolation follow-up
+
+### Live approval
+
+**BLOCKED.** Test PR #2 remains open on `ae53baecd87c55069f08596ef50ddd9b83dc3228`. GitHub reported `BLOCKED` and `CHANGES_REQUESTED`, with zero approvals. The PR author's account is still the only collaborator with write access. The live merge-readiness command rejected run `47199441711` as belonging to a prior head and rejected the superseded same-head run `47255082146` because its trusted check was no longer current. It accepted the current verification run `47257616562` and reported `ready_for_manual_merge: false`. Dismissed reviews, unauthorized reviewers, insufficient approvals and head changes have contract coverage. Live approval and invalidation after a real approval require a second authorized human. No merge was attempted. [Test PR #2](https://github.com/Niladri13072004/patchpilot-pr-lifecycle-test/pull/2)
+
+### Repository coverage and timing
+
+GitHub identifies `Niladri13072004/chat-on-steroids` (repository ID `1482322322`) as a fork of `totec448-spec/chat-on-steroids`. The remote candidate branch points to `f000ad52013634e8dd860682a40e597d26b50e47`, with parent `cdf98089e6bebc9bac4564cc93ff47d03579a26e`. It is five commits and ten changed files ahead of pinned base `7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec`. The exact binary diff SHA-256 is `637bd41578341c6dcdc57be30e8a1af377daa222603eac51695137c13d6076ce`. The existing isolated workflow used its original controller `731585e4a932966011b7350deaa2b886d78fafcb`, the same base, and the exact candidate diff. The diff hash matched before and after the test suite. [Published candidate](https://github.com/Niladri13072004/chat-on-steroids/tree/issue2364-settlement-candidate) · [Validation artifact](https://github.com/Niladri13072004/PatchPilot/actions/runs/47261096484/artifacts/15806159018)
+
+| Authorized profile | Observed result | Measured stage time |
+|---|---|---|
+| Four-file Python carton fixture | Baseline reproduced, exact patch verified, two regressions passed, existing PR evidence published. | 31 s for verification, 9 s for image build in [run 47257616562](https://github.com/Niladri13072004/patchpilot-pr-lifecycle-test/actions/runs/47257616562). |
+| 90-file PatchPilot Python repository with TypeScript analysis | Pinned AST re-export patch applied, relevant cases selected, baseline and patched result differed as expected, both regressions passed. | 28 s for the patch replay and selected tests in [run 47258426934](https://github.com/Niladri13072004/PatchPilot/actions/runs/47258426934). |
+| JavaScript Chromium MV3 issue intake | Six isolated baseline cases reproduced the issue. The authorized session persisted the pinned-file analysis and localization. | 4 s for exact-target validation and the Node reproduction, and 3 s for the later worker analysis and evidence-ingestion step. [Baseline run](https://github.com/Niladri13072004/PatchPilot/actions/runs/47258228093) · [Session acceptance](https://github.com/Niladri13072004/PatchPilot/actions/runs/47258426934) |
+| Published JavaScript/TypeScript Chromium and Bridge candidate | 17 of 17 browser cases on sandbox-enabled Chrome for Testing `159.0.8154.6`, 15 of 15 focused tests, and 887 of 887 Bridge HTTP regressions. The six original cases observed `0, 0, 0, 0, 1, 0`. | 53 s for Bridge regressions, 33 s for pinned driver setup, and 6 s for the focused and MV3 suite in [run 47261096484](https://github.com/Niladri13072004/PatchPilot/actions/runs/47261096484). |
+
+All four profiles passed their scoped checks. The large extension has 1,880 tracked files at the pinned base. Its intake profile still analyzes the authorized file only, and its candidate verification is the separate pinned browser workflow. No profile authorizes the general PatchPilot worker to apply a new patch or publish a PR for the fork. The carton profile remains the only one admitted for PatchPilot PR publication. These single-run timings identify the largest measured stages in each runner. Broader throughput and end-to-end success rates for arbitrary repositories remain unmeasured.
+
+### Security validation
+
+The audit found that incomplete fixture output could retain credential-shaped text and repository replay copied unredacted logs into both raw and structured report fields. Recognized GitHub and provider credential patterns are now redacted before a UTF-8 byte cutoff. The replay only publishes the expected observation fields and rejects malformed result shapes. The regression confirms that both published log fields discard a synthetic credential and that the ordinary verifier can still reach its verdict.
+
+The added physical probes check denial of a non-loopback connection and privilege elevation, active seccomp filtering, actual tmpfs exhaustion, and absence of a previous sandbox's file in a separately scoped container. A synthetic repository with install and build canaries is checked out inside Docker. Its script file stays inert and out-of-profile modifications are rejected. Hosted API tests use two independently signed visitor cookies and verify that a second visitor cannot enumerate, retrieve, stream or cancel the first visitor's session, or retrieve its patch by using a different session ID. Requests carrying a different repository identity also fail closed. The existing prompt injection and provider boundary tests remain in the suite.
+
+At `f2264ac0f161e91625c7197f324fe314d1203277`, Linux SQLite passed 113 of 122 tests with 9 skips (2 PostgreSQL, 5 physical Docker and 2 Windows-only). Disposable PostgreSQL with physical Docker passed 120 of 122, with only the 2 Windows-only skips. Local Windows SQLite passed 143 of 166 with 23 skips (13 Linux filesystem or analysis, 7 physical Docker and 3 PostgreSQL). The first CI attempt passed both suites and the repository replay, then received HTTP 429 during the live GitHub lookup for localization. The unchanged retry passed and produced a new `COMPLETED` session, `c9c206b8-8336-475f-aa0a-0fd374588265`, with 2,510 symbols and reproduction evidence bound to run `47258228093`. [Passing CI retry](https://github.com/Niladri13072004/PatchPilot/actions/runs/47261432497/attempts/2) · [Repository and session evidence](https://github.com/Niladri13072004/PatchPilot/actions/runs/47261432497/artifacts/15807266564)
+
+The containment checks use harmless probes of configured boundaries. They do not establish resistance to undocumented kernel or container-runtime vulnerabilities. Prompt injection tests use model doubles, and the redaction policy recognizes specified credential patterns. Production readiness remains unverified.
+
 ## Live approval, authorized repository validation and security hardening
 
 ### Live approval
@@ -49,6 +164,32 @@ The [retained evidence](https://github.com/Niladri13072004/patchpilot-pr-lifecyc
 **PASS for the curated profile.** [PatchPilot CI run 47255493513](https://github.com/Niladri13072004/PatchPilot/actions/runs/47255493513) passed at `aa785448ad4eb4c66b812825eaf400835e9a0863`. Linux SQLite passed 106 of 113 tests, with 7 skips (2 PostgreSQL, 3 physical Docker, 2 Windows-only). Linux PostgreSQL with real Docker passed 111 of 113 tests, with only the 2 Windows-only skips. With pinned dependencies, local Windows SQLite discovery passed 135 of 156 tests, with 21 skips (13 Linux filesystem or analysis, 5 physical Docker, 3 PostgreSQL). All 7 focused GitHub lifecycle tests passed.
 
 The live PR remains open and blocked. An authorized second human's approval and a merge were not exercised in GitHub. Focused contracts cover positive authorized approval, stale approval, bots, the PR author, insufficient permission, requested changes and missing branch protections. This feature is limited to the curated profile, with no general repository execution or PR publication. GitHub retains fixture verification artifacts for 30 days. After expiry the publisher and merge-readiness check require a fresh successful run.
+
+## Patch execution, test selection and independent verification
+
+Milestone 3 stages an exact candidate in a fresh, isolated Git checkout at the approved commit. Before application, Git verifies a clean index and working tree, the candidate digest, the declared file list and the tracked file modes. An index check precedes application. The runner verifies the staged scope, checks whitespace and rejects unexpected files or mode changes. Teardown discards the workspace on both success and failure.
+
+Milestone 4 selects cases from an approved test catalog and the static dependency relationships in the repository inventory. It follows dependents from the changed files and retains mandatory cases. Tests run in separate Linux containers using the existing sandbox limits. The evidence records the selected cases, their reasons, the run IDs, outcomes, exit codes, durations and bounded output. A Git conflict or a confirmed test failure is distinct from an unavailable runtime or an invalid observation.
+
+Milestone 5 reloads the registered patch under the active lease and runs an independent baseline, the patched reproducer and selected regressions. It binds those results to the commit, patch bytes, applied Git diff, test plan and immutable image. Only an independently observed original failure followed by passing patched checks can produce `VERIFIED`. Patch rejection or a confirmed check failure can produce `FAILED`. Missing reproduction or incomplete runtime evidence produces `INCONCLUSIVE`. When Docker cannot confirm teardown, the existing worker recovery path still owns cleanup.
+
+The hosted repair path continues to admit the curated fixture. The separate pinned repository CI profile uses the same sandbox and patch staging code to replay PatchPilot's AST re-export repair against its own repository history. Its commands and exact inputs are approved in the controller. General third-party project test execution remains outside the admission policy.
+
+**PASS for all three milestones within that scope.** [CI run 47193454743](https://github.com/Niladri13072004/PatchPilot/actions/runs/47193454743) tested commit `18f0402678ea0e6d7cba1a74313b6c7ce246619d`. Linux SQLite passed 99 of 106 tests with seven skips for PostgreSQL, physical Docker or Windows. The disposable PostgreSQL and physical Docker pass ran the same 106 tests with 104 passes and only the two Windows checks skipped. It exercised real fixture intake with the actual image digest, exact patch registration and reload, publication through the lease, cancellation, recovery, wrong-base rejection, path scope enforcement and a multi-file conflict with a clean index and worktree. The local Windows SQLite suite passed 128 of 149 tests with 21 skips, and the Studio TypeScript check passed.
+
+The real repository replay at base `8dd8db4fd757ceafa867fc97b789a072d741bc78` saw the namespace re-export alias missing in the baseline and present after the patch. The dependency selector included two existing AST regression tests and omitted the unrelated inventory case. Both regressions passed in separate containers. Git detected no unintended changes. The candidate SHA-256 is `312392a21a3c3e5857988cf55a0746fc587c43894af99bf8bb45834c718215e6`, the normalized applied diff SHA-256 is `efa557e3a1b50857ca194ceccd8c4e7fe90522d93f618ee645037c91f6a3a7a2`, and the image ID is `sha256:0bc59cbab088ca61119c9e5c1a3b96c778283fdf4958c3551590441fa273a8fe`. The [verification artifact](https://github.com/Niladri13072004/PatchPilot/actions/runs/47193454743/artifacts/15767992915) records the five container run IDs and the final `VERIFIED` decision.
+
+## Repository intelligence and worker lifecycle integration
+
+The authorized worker prepares and verifies repository data under its job lease and holds the workspace lock through analysis and cleanup. The prepared source root's identity and the SHA-256 of each verified file bind the Linux inventory to the snapshot. The inventory pins each file descriptor before reading and rejects file replacement, symlinks, hard links and traversal outside the workspace. Tree-sitter extracts bounded JavaScript and TypeScript syntax facts. The worker persists them before ranking candidates, and `GET /api/v1/repairs/{session_id}/analysis/search?q=...` returns symbol locations, direct dependencies and dependents from that same session report.
+
+Workspace ownership is recorded before directory creation and stays recorded until deletion succeeds. A replacement worker must wait for lease revocation and exclusive access before cleaning an interrupted attempt. The store blocks outcomes and recovery requeues while a workspace remains uncleaned. These changes use the existing schema and authorization rules.
+
+Integration **PASS** at `e62e3fb6f3ae6ff9096c8898b6f318bcebd4c5b2` on the dedicated [CI run](https://github.com/Niladri13072004/PatchPilot/actions/runs/47183401830). Linux SQLite passed 65 of 69 cases with 4 skips. Linux PostgreSQL passed 33 of 34 with one physical Docker skip. Windows SQLite passed 53 of 67 with 14 skips. The real Git fixture traversed archive verification, leased analysis, persisted localization, API search and cleanup on both Linux databases. The cross-process crash test passed on Linux and Windows, showing that cleanup waited for lock release and the replacement lease used a new generation. The full local Windows SQLite suite passed 126 of 144 cases with 18 skips.
+
+The Linux run also analyzed the original pinned Issue #2364 blob through a new disposable session and revalidated the existing reproduction artifact. Session `cabe51e7-15f6-4505-94bc-12fca4ca41f6` recorded 2,510 symbols, with `appAllowsHistoryRetry` still the top evidence-based candidate. The report artifact is attached to the same CI run.
+
+Native Windows repository analysis remains disabled. Its tests verify refusal and exercise workspace recovery on the worker-owned temp filesystem. Static dependency resolution covers relative JavaScript and TypeScript imports and re-exports. It does not execute project configuration, resolve package aliases, or infer dynamic imports. Physical Docker teardown was not rerun, and workspaces must remain on a worker-controlled filesystem. Earlier status entries describe the state before this integration run.
 
 ## Review-only patch generation for Issue 2364
 
@@ -300,3 +441,29 @@ Independent source probe on Windows: fetched the 845,341-byte pinned public blob
 Final regression commands and results: `python -B -m unittest discover -s tests -v` ran 131 invocations on SQLite with 116 passed and 15 skipped, and 131 invocations on disposable PostgreSQL 17.10 with 119 passed and 12 skipped. Also passed the SQLite AST migration upgrade/downgrade round trip in isolation and `python -B -m alembic upgrade head` on the new PostgreSQL database. The suite tested concurrent duplicate submissions and lease claims, partial and failed analysis, pending lease recovery, stale localization, cancellation, and report scoping. Platform and physical Docker skips remain visible in the logs. A successful reproduction with a partial AST report can be resubmitted as a new authorized session. The existing session-linked retry eligibility still follows the terminal repair or reproduction outcome.
 
 Before the successful Linux CI acceptance above, automatic approval review rejected publishing the disposable Ubuntu workflow because it interpreted the upstream restriction as applying to PatchPilot's validation branch. WSL was absent, Docker and Podman were unavailable, and the host sample had 769 MiB available under the 1.5 GiB disposable VM floor.
+
+## Issue 2364 proposal v2 preparation
+
+The authorized local session `58f466fb-f5c4-4fd7-a0e1-961c0bf9ed5b` now exposes an imported manual proposal 2 through the session API. Its diff SHA-256 is `9a588cd6dc1542d3fa62f8201e49c77981d119de3b5f7b8b8525170c08ebe7eb`, base commit `7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec`, and verdict remains `UNVERIFIED`. Proposal 1 remains available with SHA-256 `4ef638670929f4120665f1397677327ce15242480bb62801fb50b32c66e33d41`. Import requires local mode, enabled proposals, session ownership, matching evidence and target, explicit authorization, a matching hash and the approved file header. The SQLite proposal tests passed 4/4, including API import isolation and preservation of prior bytes.
+
+The original six-case harness is preserved. A separate v2 gate harness adds Stop, epoch and wrong-conversation checks but has not been run. The real-DOM activity lifecycle harness and isolated executable workflow remain incomplete. No patch was applied or executed. The detailed plan and known timeout risks are in `docs/issue-2364-v2-validation.md`.
+
+## Issue 2364 v2 validation review
+
+Input provenance preflight implemented; synthetic checker test passed 1/1 and the retained v2 source and diff hashes matched. Lifecycle review found that v2 discards late unrelated activity responses and releases its polling guard while the transport may still be pending. The pinned upstream DOM tests also use an affirmative `{ wanted: true }` response without `until`, which v2 rejects. A real-DOM driver, independently admitted sandbox and executable patched-source CI workflow remain incomplete. V2 remains `UNVERIFIED`; neither patch nor target source was executed.
+
+## Issue 2364 proposal v3
+
+The authorized session `58f466fb-f5c4-4fd7-a0e1-961c0bf9ed5b` contains review proposal 3, SHA-256 `213d06a5ceb9b2735aecb3b32c4a62b7abdfc57a6e2faccec1d7a4ce2bb930d4`, for base `7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec`. It was generated manually from the lifecycle audit and is `UNVERIFIED`. Versions 1 and 2 remain separately downloadable with their original hashes. The diff passed `git apply --check` against the retained pinned blob; it was not applied or executed.
+
+The proposal keeps the original activity request under the polling guard until settlement, processes late replies through the existing activity path, and refuses their Retry permission after the timeout. It allows a missing `until` for an affirmative response. The separate explicit-advance clock passed two infrastructure tests but has not been integrated into a real DOM driver. No v3 behavioral test has run. A permanently hanging transport keeps activity polling blocked; a transient navigation that occurs without any observed route transition remains a risk. Independent sandbox admission and review are still required.
+
+## Issue 2364 v3 transport investigation
+
+The pinned service worker bounds fetch to response headers, but response parsing and other work are outside that timeout. `runtime.sendMessage` has no exposed cancellation handle in this path, and activity is serialized per tab. A safe cancellation acknowledgement must prove the original operation has settled; a timeout alone does not. V3 cannot unblock a permanently pending message safely. `observe` cannot prove that it noticed an entire A-to-B-to-A transition between observations. See `docs/issue-2364-transport-investigation.md` for the proposed contract and limitations.
+
+Four synthetic fake-clock and reference-model tests passed. They are not real DOM, browser transport or v3 validation. The requested DOM driver and isolated execution environment remain incomplete; v3 remains UNVERIFIED.
+
+## Issue 2364 Linux MV3 validation
+
+GitHub Actions run 47031706215 on Ubuntu 24.04 verified candidate commit `57a36e0cfed2b7a1b65480ac88ec40a5f9812763` by applying and regenerating diff SHA-256 `dd9909a5dad3d7d1ab90f96f1fbec3f7016ccc543f834315b8c589837f773466`. All 12 extracted gate and worker lifecycle tests passed. The Chromium MV3 test did not start because Chromium reported `No usable sandbox` in the default-seccomp network-isolated Docker container. Chromium revision `1255` was used through Playwright 1.65.1; the executable version could not be observed because startup failed. No Chrome IPC or DOM lifecycle case ran. The result is BLOCKED and the candidate remains UNVERIFIED. Run logs and the exact applied diff were saved under `.patchpilot/issue2364-linux-ci-47031706215`; workflow artifact retention is seven days. No test or browser sandbox checks were disabled.
