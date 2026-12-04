@@ -91,3 +91,20 @@ class WorkspaceTests(TestCase):
                 with self.assertRaises(WorkspaceError):
                     self.prepare()
                 self.assertFalse(self.manager._path(self.session, self.attempt).exists())
+
+    def test_archive_rejects_links_even_when_the_link_name_is_an_approved_file(self):
+        outside = Path(self.directory.name) / "outside.txt"
+        outside.write_bytes(b"synthetic canary")
+        for member_type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+            with self.subTest(member_type=member_type):
+                stream = io.BytesIO()
+                with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+                    entry = tarfile.TarInfo("repo/readme.txt")
+                    entry.type = member_type
+                    entry.linkname = str(outside)
+                    archive.addfile(entry)
+                self.archive = stream.getvalue()
+                with self.assertRaisesRegex(WorkspaceError, "unexpected file or link"):
+                    self.prepare()
+                self.assertFalse(self.manager._path(self.session, self.attempt).exists())
+                self.assertEqual(outside.read_bytes(), b"synthetic canary")
