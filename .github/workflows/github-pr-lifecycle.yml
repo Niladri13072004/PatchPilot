@@ -37,6 +37,7 @@ jobs:
       - name: Build the isolated Linux runtime
         run: |
           docker info --format '{{.OSType}}' | grep -x linux
+          docker build -f Dockerfile.fixture -t patchpilot-fixture:milestones .
           docker build -f Dockerfile.repository-verification -t patchpilot-replay:pr .
           printf 'PATCHPILOT_SANDBOX_IMAGE=%s\n' "$(docker image inspect --format '{{.Id}}' patchpilot-replay:pr)" >> "$GITHUB_ENV"
       - name: Run PostgreSQL and physical sandbox regressions
