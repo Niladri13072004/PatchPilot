@@ -2,11 +2,13 @@
 
 from dataclasses import asdict, dataclass
 from datetime import timedelta
+from pathlib import PurePosixPath
 from uuid import UUID
 
 from sqlalchemy import or_, select
 
-from .analysis_report import MAX_REPORT_BYTES, SCHEMA_VERSION, legacy_report, navigation_facts, normalize_report, report_bytes
+from .analysis_report import (MAX_REPORT_BYTES, MODULE_EXTENSIONS, SCHEMA_VERSION, UNSUPPORTED_SOURCE,
+                              legacy_report, navigation_facts, normalize_report, report_bytes)
 from .fixture import canonical_json, sha256
 from .fixture_git import BASE_COMMIT
 from .intake_schema import execution_authorizations, issue_preflights, repair_sessions, session_events, worker_jobs
@@ -15,6 +17,7 @@ from .localization import build_report
 from .manifest import manifest
 from .repair import Attempt, validate_evaluation
 from .repair_target import targets
+from .repository_inventory import EXCLUDED
 from . import reproduction as issue2364
 from .worker_schema import artifacts, attempts, evaluations, leases, outcomes, proposals, retries, workspaces, repository_analyses, reproduction_reports
 from .workspace import WorkspaceError
@@ -222,11 +225,17 @@ class WorkerStore(IntakeStore):
                     for fact in projected['files']):
                 raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Analysis facts did not match the pinned source')
             verified = workspace.get('verified_files')
-            if verified is not None and any(
-                    fact['parse_status'] == 'ok' and (not fact.get('source_sha256')
-                                                     or fact['source_sha256'] != verified.get(fact['path']))
-                    for fact in projected['files']):
-                raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Analysis facts did not match the verified snapshot')
+            if verified is not None:
+                parsed = {fact['path']: fact.get('source_sha256') for fact in projected['files']
+                          if fact['parse_status'] == 'ok'}
+                if any(not digest or digest != verified.get(path) for path, digest in parsed.items()):
+                    raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Analysis facts did not match the verified snapshot')
+                if projected['coverage']['status'] == 'complete':
+                    expected = {name for name in verified if
+                                PurePosixPath(name).suffix.lower() in (*MODULE_EXTENSIONS, *UNSUPPORTED_SOURCE)
+                                and not any(part.lower() in EXCLUDED for part in PurePosixPath(name).parts[:-1])}
+                    if expected - parsed.keys():
+                        raise IntakeError(409, 'ANALYSIS_COVERAGE_MISMATCH', 'Complete analysis omitted verified source')
             if record['status'] in {'COMPLETED', 'PARTIAL', 'FAILED'}:
                 existing = _verify_analysis(record, target['target_id'])
                 if existing is not None and {key: value for key, value in existing.items()

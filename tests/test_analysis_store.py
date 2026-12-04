@@ -139,6 +139,9 @@ class AnalysisStoreTests(unittest.TestCase):
                          {'attempt_id': uuid4()}):
             with self.subTest(override=override), self.assertRaises(IntakeError):
                 self.store.finish_repository_analysis(lease, {**workspace, **override}, report)
+        with self.assertRaisesRegex(IntakeError, 'omitted verified source'):
+            self.store.finish_repository_analysis(lease, {**workspace, 'verified_files': {
+                'src/a.js': parsed['source_sha256'], 'src/b.js': 'b' * 64}}, report)
         self.store.finish_repository_analysis(lease, workspace, report)
         self.store.record_localization(lease, workspace, [{'symbol':'f', 'path':'src/a.js', 'excerpt':canary}])
         self.store.finish_repository_analysis(lease, workspace, report)
