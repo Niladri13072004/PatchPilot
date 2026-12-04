@@ -119,3 +119,11 @@ class RepositoryGraphTests(unittest.TestCase):
         changed = deepcopy(report)
         changed['relationship_graph']['reverse']['callers'] = {'forged': [0]}
         self.assertEqual(normalize_report(changed, {'kind': 'snapshot'})['relationship_graph'], report['relationship_graph'])
+
+    def test_escaped_binding_cannot_fabricate_a_commonjs_edge(self):
+        report = self.analyze({'a.cjs': r"const \u0072equire = local; function run(){require('./b.cjs');}",
+                               'b.cjs': 'module.exports = function target() {};'})
+        self.assertEqual(report['coverage']['status'], 'complete')
+        graph = report['relationship_graph']
+        self.assertEqual(graph['status'], 'partial')
+        self.assertNotIn('resolved', {item['resolution'] for item in graph['module_edges'] + graph['call_edges']})

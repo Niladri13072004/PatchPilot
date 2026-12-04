@@ -230,8 +230,11 @@ def analyze_javascript_relationships(root, path, symbols, imports, exports, safe
                            if original else None)
         elif kind == 'export_statement' and facts.retain():
             export_sites.append((node, scope))
-        elif kind == 'identifier':
-            if (_name(node, safe_name) in {'exports', 'module'} and facts.retain()):
+        elif kind in {'identifier', 'shorthand_property_identifier_pattern'}:
+            if b'\\' in node.text:
+                # The binding can decode to an otherwise ordinary identifier.
+                facts.opaque = True
+            if _name(node, safe_name) in {'exports', 'module'} and facts.retain():
                 export_refs.append((node, scope))
         elif kind in {'assignment_expression', 'augmented_assignment_expression', 'update_expression'} or (
                 kind == 'unary_expression' and node.child(0).type == 'delete'):
