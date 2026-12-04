@@ -1,5 +1,37 @@
 # Implementation status
 
+## Live approval, authorized repository validation and security hardening
+
+### Live approval
+
+**BLOCKED for independent human approval.** GitHub lists the author of [test PR #2](https://github.com/Niladri13072004/patchpilot-pr-lifecycle-test/pull/2) as the only collaborator with write access. On head `ae53baecd87c55069f08596ef50ddd9b83dc3228`, GitHub and PatchPilot both reported merge blocked. The live CLI rejected a passing report bound to an older head and accepted a [fresh independent run](https://github.com/Niladri13072004/patchpilot-pr-lifecycle-test/actions/runs/47257616562) for the current head. The PR description now links the [fresh artifact](https://github.com/Niladri13072004/patchpilot-pr-lifecycle-test/actions/runs/47257616562/artifacts/15804761758). The PR is open and unmerged.
+
+Merge readiness now requires the configured approval count, associates each current permission check with the reviewer's numeric GitHub user ID, and reloads the PR before reporting readiness. Contract tests exercise fresh, stale and dismissed approvals, blocked reviewer identities, insufficient permission and approval count, requested changes, and head or evidence changes after the review read. GitHub still owns enforcement during a human merge. A real fresh approval and the end-to-end transition from that approval to a stale head remain unverified.
+
+### Authorized repository coverage
+
+| Profile | Covered in scope | Remaining limits |
+|---|---|---|
+| `Niladri13072004/patchpilot-pr-lifecycle-test` | Four tracked entries at the approved base. Fresh physical Python baseline reproduction, a pinned arithmetic change, the patched reproducer and two regressions, exact-hash verification, and publication on the existing PR. | The rerun replays the retained patch. Selection uses the curated test catalog. |
+| `Niladri13072004/PatchPilot` | Ninety tracked entries at the approved base. Python controller with TypeScript analysis. The approved namespace re-export patch is replayed in physical Docker with dependency-based selection and an independent baseline, patched reproducer and regressions. | Uses a reviewed patch and controller-owned probes. The repository replay profile has no PR publication admission. |
+| `totec448-spec/chat-on-steroids` issue 2364 | JavaScript Chromium MV3 extension. Six baseline scenarios ran in the approved Node Docker profile. The authorized session localizes the defect from one pinned source file under Linux confinement. | The profile ends with reproduction and localization. Patch execution and PR publication have separate admission requirements. |
+
+The fresh Issue 2364 baseline observed clicks `0, 1, 1, 1, 1, 0` against expected `0, 0, 0, 0, 1, 0` on Node `v22.23.5`. The collector validated the run, controller, archive digest and all six cases before returning `REPRODUCED`. [Fresh reproduction report](https://github.com/Niladri13072004/PatchPilot/actions/runs/47258228093/artifacts/15804182482)
+
+The Linux worker persisted the fresh reproduction run ID with the pinned source in PostgreSQL session `6eafeb60-3ee5-40ca-a886-4865852c3a0e`. Its completed analysis contained 2,510 symbols and ranked `appAllowsHistoryRetry` first. The same CI run replayed the authorized PatchPilot AST repair. The namespace alias was absent at baseline and present after patching, and both selected regressions passed. The verdict was `VERIFIED` for patch SHA-256 `312392a21a3c3e5857988cf55a0746fc587c43894af99bf8bb45834c718215e6`. [Repository verification and session analysis artifact](https://github.com/Niladri13072004/PatchPilot/actions/runs/47258426934/artifacts/15805058108)
+
+Only one of the three profiles admits PR publication, and that profile reached a verified PR. None of these runs exercised all stages with a freshly generated patch across multiple languages or project sizes. The sample does not establish a general repository repair success rate.
+
+### Defensive validation
+
+Provider requests now reject recognized credential patterns anywhere in the serialized context. This closes the path from a retained rejected manual diff into a regeneration request. The regression uses a synthetic credential, verifies that the transport receives no request and preserves the historical diff bytes. A separate proposal test feeds a source comment aimed at expanding edit scope and a corresponding simulated model response. The worker blocks the out-of-scope edit and exposes no new diff.
+
+The Docker controller now caps each attached output stream at 64 KiB before decoding or recording it. On overflow it stops the attachment, verifies container cleanup and returns an incomplete run. The physical test uses synthetic host file and environment canaries and checks the container has only loopback, no Docker socket, a read-only root, no effective capabilities, no privilege escalation, and the configured cgroup RAM, process and CPU limits plus bounded tmpfs. It also overflows the output budget and confirms the scoped container is gone. Archive tests reject path traversal and link entries even when the link uses an approved filename. Linux filesystem tests and session tests exercise confinement, expired lease fencing and cross-session evidence denial.
+
+The final code run at `636099c7d8b2ff60a24614a40ee4b1d9e5c9734f` passed both Ubuntu 24.04 jobs. Linux SQLite ran 118 tests with 110 passed and 8 skips (2 PostgreSQL, 4 physical Docker and 2 Windows-only). The disposable PostgreSQL 17 and physical Docker suite ran 118 tests with 116 passed and 2 Windows-only skips. Local Windows SQLite ran 161 tests with 139 passed and 22 skips (13 Linux filesystem or analysis, 6 physical Docker and 3 PostgreSQL). The first CI attempt found that the local manual import API was absent on the CI branch. The final CI credential regression seeds the same retained diff state directly and exercises the real queue, rejection, regeneration and provider boundary. [Passing CI run](https://github.com/Niladri13072004/PatchPilot/actions/runs/47258426934)
+
+Production readiness remains unverified. Recognized credential patterns do not cover every secret format. The prompt injection regression uses a controlled model response. The physical probes cover the configured Docker boundary and do not establish safety for arbitrary workloads or live third-party model behavior.
+
 ## Milestone 6 — GitHub pull requests and review lifecycle
 
 The lifecycle is available through `python -m scripts.github_pr_lifecycle <policy.json>` for the curated carton fixture. The operator policy pins the GitHub repository ID and full name, issue number and protected base commit. The publisher also checks the current GitHub permissions, branch rules, exact candidate tree and blob hashes. Candidate source is restricted to the approved change in `cartons.py`. The trusted GitHub Actions workflow executes verification in Docker using the pinned controller and trusted base, with no candidate checkout on the runner. It publishes an exact-head required check and retains the verification artifact.
