@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel
 
-from .fixture import sha256
+from .fixture import canonical_json, sha256
 from .fixture_harness import APPLY_COMMANDS, CHECKOUT_COMMANDS
 from .sandbox import CHECK_TIMEOUT, PYTHON_CHECK
 
@@ -15,7 +15,8 @@ class RunProof(BaseModel):
     stage: str
     check_id: str
     commands: tuple[tuple[str, ...], ...]
-    exit_code: int
+    exit_code: int | None
+    status: str
     timeout_seconds: int
     duration_ms: int
     stdout_artifact_id: str
@@ -47,6 +48,9 @@ class VerificationManifest(BaseModel):
     runs: list[RunProof]
     integrity_checks: dict[str, bool]
     computed_verdict: str
+    verification_mode: str
+    discovery_run_id: str
+    test_plan_sha256: str
     reason: str
     created_at: datetime
 
@@ -63,7 +67,8 @@ def manifest(report: dict, session: dict, created_at: datetime) -> dict:
             commands = (*checkout_commands, *APPLY_COMMANDS, PYTHON_CHECK)
         runs.append(RunProof(
             run_id=run_id, stage=test["stage"], check_id=test["check_id"], commands=commands,
-            exit_code=test["exit_code"], timeout_seconds=CHECK_TIMEOUT, duration_ms=test["duration_ms"],
+            exit_code=test["exit_code"], status=test["status"],
+            timeout_seconds=CHECK_TIMEOUT, duration_ms=test["duration_ms"],
             stdout_artifact_id=f"{run_id}-stdout", stdout_sha256=sha256(test["stdout"]),
             stderr_artifact_id=f"{run_id}-stderr", stderr_sha256=sha256(test["stderr"]),
         ))
@@ -87,4 +92,6 @@ def manifest(report: dict, session: dict, created_at: datetime) -> dict:
             ),
         },
         runs=runs, computed_verdict=report["verdict"], reason=report["reason"], created_at=created_at,
+        verification_mode=report["verification_mode"], discovery_run_id=report["discovery_run_id"],
+        test_plan_sha256=sha256(canonical_json(report["test_plan"])),
     ).model_dump(mode="json")

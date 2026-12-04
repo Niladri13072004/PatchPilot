@@ -23,8 +23,12 @@ from .fixture import APPROVED_SNAPSHOT, canonical_json, sha256
 from .fixture_git import BASE_COMMIT
 from .github import SHA_PATTERN, GitHubClient, GitHubError, PublicIssue
 from .intake_store import PREVIEW_TTL, IntakeError, IntakeStore, database_engine
+from .localization import module_navigation, search_symbols
 from .openrouter import DEFAULT_MODEL, setting
+from . import proposal
+from .proposal_store import ProposalStore
 from .repair_target import repair_target
+from . import reproduction as issue2364
 from .sandbox import IMAGE_PATTERN
 from .worker_store import WorkerStore
 
@@ -118,6 +122,21 @@ class RepairRequest(BaseModel):
     authorize_execution: StrictBool
 
 
+class ReproductionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirmed_base_commit_sha: Literal[issue2364.BASE_SHA]
+    authorize_execution: StrictBool
+    authorize_static_analysis: StrictBool = False
+    retry_of: UUID | None = None
+
+
+class ProposalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    authorize_provider: StrictBool
+    policy_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    previous_version: int | None = Field(default=None, strict=True, ge=1, le=proposal.MAX_VERSIONS)
+
+
 class JudgeCode(BaseModel):
     model_config = ConfigDict(extra="forbid")
     code: str = Field(min_length=1, max_length=300)
@@ -156,6 +175,8 @@ class RepairSnapshot(RepairSummary):
     prior_session_id: UUID | None = None
     history_expired: bool = False
     diff_expired: bool = False
+    reproduction: dict | None = None
+    analysis: dict | None = None
 
 
 ExpectedTarget = Annotated[str | None, Query(pattern=r"^[0-9a-f]{64}$")]
@@ -373,6 +394,118 @@ def create_app(
             })
 
     if worker_store is not None:
+        proposal_store = ProposalStore(worker_store)
+
+        @app.get("/api/v1/patch-proposal-policy")
+        def patch_proposal_policy(request: Request, response: Response):
+            principal(request)
+            response.headers["Cache-Control"] = "no-store"
+            if current_policy.mode != "LOCAL_SELF_HOSTED" or os.environ.get("PATCHPILOT_2364_PATCH_PROPOSALS") != "1":
+                raise IntakeError(404, "PROPOSALS_DISABLED", "Patch proposals are disabled")
+            return proposal.disclosure()
+
+        @app.post("/api/v1/repairs/{session_id}/proposals", status_code=202)
+        def queue_proposal(session_id: UUID, payload: ProposalRequest, request: Request, response: Response,
+                           target_id: ExpectedTarget = None):
+            policy = patch_proposal_policy(request, response)
+            if not payload.authorize_provider or policy["policy_id"] != payload.policy_id:
+                raise IntakeError(422, "PROVIDER_CONSENT_REQUIRED", "Confirm the current proposal provider disclosure")
+            return proposal_store.queue(principal(request), session_id, target_id, policy, payload.previous_version)
+
+        @app.get("/api/v1/repairs/{session_id}/proposals")
+        def list_proposals(session_id: UUID, request: Request, response: Response, target_id: ExpectedTarget = None):
+            response.headers["Cache-Control"] = "no-store"
+            return {"proposals": proposal_store.list(principal(request), session_id, target_id)}
+
+        @app.post("/api/v1/repairs/{session_id}/proposals/{version}/reject")
+        def reject_proposal(session_id: UUID, version: int, request: Request, response: Response,
+                            target_id: ExpectedTarget = None):
+            response.headers["Cache-Control"] = "no-store"
+            return proposal_store.reject(principal(request), session_id, target_id, version)
+
+        @app.get("/api/v1/repairs/{session_id}/proposals/{version}/diff")
+        def download_proposal(session_id: UUID, version: int, request: Request, target_id: ExpectedTarget = None):
+            diff, digest = proposal_store.download(principal(request), session_id, target_id, version)
+            return Response(diff, media_type="text/plain", headers={
+                "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": 'attachment; filename="proposed.patch"',
+                "X-PatchPilot-Diff-SHA256": digest, "X-PatchPilot-Verification-Status": "UNVERIFIED",
+            })
+
+        @app.post("/api/v1/reproductions/issue-2364", status_code=202)
+        def authorize_reproduction(
+            payload: ReproductionRequest, request: Request, response: Response,
+            idempotency_key: Annotated[str, Header(pattern=r"^[A-Za-z0-9._-]{1,128}$")],
+        ) -> RepairSnapshot:
+            owner = principal(request)
+            if current_policy.mode != "LOCAL_SELF_HOSTED":
+                raise IntakeError(404, "REPRODUCTION_UNAVAILABLE", "This reproduction is local operator only")
+            if not payload.authorize_execution:
+                raise IntakeError(422, "EXECUTION_AUTHORIZATION_REQUIRED", "Confirm reproduction before queueing it")
+            response.headers["Cache-Control"] = "no-store"
+            request_data = payload.model_dump(mode="json", exclude={"authorize_static_analysis"})
+            if payload.authorize_static_analysis:
+                request_data["authorize_static_analysis"] = True
+            request_hash = sha256(canonical_json({"profile": issue2364.PROFILE, **request_data}))
+            replay = worker_store.replay(owner, idempotency_key, request_hash)
+            if replay is not None:
+                return RepairSnapshot.model_validate(replay)
+            try:
+                approved = issue2364.configured_run()
+            except ValueError:
+                approved = None
+            if approved is None:
+                raise IntakeError(403, "REPRODUCTION_NOT_APPROVED", "Configure an approved CI run first")
+            if payload.authorize_static_analysis and os.environ.get("PATCHPILOT_2364_STATIC_ANALYSIS") != "1":
+                raise IntakeError(403, "STATIC_ANALYSIS_NOT_APPROVED", "Pinned static analysis is disabled")
+            issue = github.resolve(issue2364.ISSUE_URL, issue2364.BASE_SHA)
+            if not issue2364.matches_target(issue.repository_id, issue.repository, issue.issue_number,
+                                           issue.issue_url, issue.base_commit_sha):
+                raise IntakeError(403, "REPRODUCTION_TARGET_MISMATCH", "Issue differs from the approved CI target")
+            approved_policy = approved.policy()
+            if payload.authorize_static_analysis:
+                approved_policy["static_analysis"] = True
+            disclosure = {"provider": None, "payload": None}
+            preview_id = uuid4()
+            worker_store.save_preflight({
+                "id": preview_id, "principal_id": owner, "github_repository_id": issue.repository_id,
+                "repository": issue.repository, "issue_number": issue.issue_number, "issue_url": issue.issue_url,
+                "issue_title": issue.issue_title, "target_ref": issue.target_ref, "base_commit_sha": issue.base_commit_sha,
+                "mode": current_policy.mode, "denial_code": None,
+                "policy_sha256": sha256(canonical_json(approved_policy)),
+                "provider_disclosure_sha256": sha256(canonical_json(disclosure)),
+            })
+            receipt = worker_store.enqueue(owner, worker_store.preview(owner, preview_id), idempotency_key,
+                                           request_hash, approved_policy, disclosure, retry_of=payload.retry_of)
+            return RepairSnapshot.model_validate(receipt)
+
+        @app.get("/api/v1/repairs/{session_id}/reproduction")
+        def reproduction(session_id: UUID, request: Request, response: Response,
+                         target_id: ExpectedTarget = None):
+            response.headers["Cache-Control"] = "no-store"
+            return {"reproduction": worker_store.reproduction_report(principal(request), session_id, target_id=target_id)}
+
+        @app.get("/api/v1/repairs/{session_id}/analysis")
+        def repository_analysis(session_id: UUID, request: Request, response: Response,
+                                target_id: ExpectedTarget = None):
+            response.headers["Cache-Control"] = "no-store"
+            record = worker_store.repository_analysis(principal(request), session_id, target_id=target_id)
+            return {"analysis": record}
+
+        @app.get("/api/v1/repairs/{session_id}/analysis/search")
+        def repository_search(session_id: UUID, request: Request, response: Response,
+                              q: Annotated[str, Query(min_length=1, max_length=128)],
+                              target_id: ExpectedTarget = None):
+            response.headers["Cache-Control"] = "no-store"
+            record = worker_store.repository_analysis(principal(request), session_id, target_id=target_id)
+            if record is None or record["status"] not in {"COMPLETED", "PARTIAL"}:
+                return {"hits": [], "analysis_status": record["status"] if record else None}
+            result = record["result"]
+            hits = search_symbols(result, q)
+            navigation = module_navigation(result, {hit["path"] for hit in hits})
+            return {"hits": [{**hit, **navigation[hit["path"]]} for hit in hits],
+                    "analysis_status": record["status"]}
+
         @app.get("/api/v1/repairs")
         def history(request: Request, response: Response, offset: Annotated[int, Query(ge=0)] = 0) -> RepairHistory:
             owner = principal(request)

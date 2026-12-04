@@ -1,0 +1,60 @@
+name: PatchPilot independent PR verification
+on:
+  workflow_dispatch:
+    inputs:
+      head_sha:
+        required: true
+        type: string
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+permissions:
+  contents: read
+  checks: write
+jobs:
+  verification:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted-base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Niladri13072004/PatchPilot
+          ref: __CONTROLLER_COMMIT__
+          path: controller
+          persist-credentials: false
+      - name: Build the curated sandbox
+        working-directory: controller
+        run: |
+          docker build -f Dockerfile.fixture -t patchpilot-fixture:pr .
+          printf 'PATCHPILOT_SANDBOX_IMAGE=%s\n' "$(docker image inspect --format '{{.Id}}' patchpilot-fixture:pr)" >> "$GITHUB_ENV"
+      - name: Verify the authorized candidate
+        id: verify
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PATCHPILOT_PR_POLICY: trusted-base/patchpilot-policy.json
+          PYTHONPATH: controller
+        run: python3 -B controller/scripts/github_pr_verify.py
+      - name: Retain verification report
+        id: upload
+        if: always() && hashFiles('verification.json') != ''
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: patchpilot-verification-${{ github.run_attempt }}
+          path: verification.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Set the required check on the exact PR head
+        if: always() && hashFiles('verification-check.json') != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PATCHPILOT_PR_POLICY: trusted-base/patchpilot-policy.json
+          PATCHPILOT_PR_FINISH: '1'
+          PATCHPILOT_PR_SUCCESS: ${{ steps.verify.outcome == 'success' && steps.upload.outcome == 'success' }}
+          PYTHONPATH: controller
+        run: python3 -B controller/scripts/github_pr_verify.py

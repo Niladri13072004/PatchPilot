@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import Link from "next/link";
+import { RepositoryIntelligence } from "./repository-intelligence";
+import type { RepositoryAnalysis } from "./repository-intelligence";
 
 type Check = {
   stage: string;
@@ -48,6 +50,7 @@ type Session = RepairSummary & {
   prior_session_id?: string;
   history_expired?: boolean;
   diff_expired?: boolean;
+  analysis?: RepositoryAnalysis | null;
 };
 type Preview = Target & {
   preflight_id: string;
@@ -396,9 +399,15 @@ export default function Studio() {
   const draftMatchesSelection = (selection?.kind === "fixture" && !issue.trim() && !target.trim())
     || (selection?.kind === "issue" && issue.trim() === selection.url && target.trim() === selection.ref);
   const report = current?.report;
+  const analysis = current?.analysis;
+  const proof = analysis?.result?.provenance;
+  const analysisMismatch = !!current && !!analysis && (analysis.session_id !== current.session_id
+    || analysis.base_commit_sha !== current.target.base_commit_sha
+    || !!proof && (proof.session_id !== current.session_id || proof.target_id !== current.target.target_id
+      || proof.base_commit_sha !== current.target.base_commit_sha));
   const preflightPending = mode === null || !!pending;
   const canRetry = current?.status === "ERRORED" || (current?.status === "COMPLETED" &&
-    (current.verdict === "FAILED" || current.verdict === "UNVERIFIED"));
+    (current.verdict === "FAILED" || current.verdict === "UNVERIFIED" || current.verdict === "INCONCLUSIVE"));
   return (
     <>
       <header className="topbar">
@@ -531,6 +540,8 @@ export default function Studio() {
             </>}
           </section>
         </div>
+        {current && <RepositoryIntelligence key={current.session_id} target={current.target}
+          analysis={analysisMismatch ? null : analysis} mismatch={analysisMismatch} />}
         <section className="panel history" aria-labelledby="history-title">
           <div className="panel-head"><h2 id="history-title">Session history</h2></div>
           {historyError && <p className="error">{historyError}</p>}

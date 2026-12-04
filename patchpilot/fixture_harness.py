@@ -8,15 +8,18 @@ CHECKOUT_COMMANDS = (
     ("git", "status", "--porcelain", "--untracked-files=all"),
 )
 APPLY_COMMANDS = (
-    ("git", "apply", "--check", "--unidiff-zero", "-"),
-    ("git", "apply", "--unidiff-zero", "-"),
-    ("git", "diff", "--check", "HEAD"),
-    ("git", "diff", "--name-only", "HEAD"),
-    ("git", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--src-prefix=a/",
-     "--dst-prefix=b/", "--unified=3", "HEAD", "--", "cartons.py"),
+    ("git", "apply", "--numstat", "-z", "-"),
+    ("git", "apply", "--check", "--index", "--unidiff-zero", "-"),
+    ("git", "apply", "--index", "--unidiff-zero", "-"),
+    ("git", "diff", "--cached", "--check", "HEAD"),
+    ("git", "diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD"),
+    ("git", "diff", "--cached", "--summary", "--no-renames", "HEAD"),
+    ("git", "diff", "--quiet"),
+    ("git", "diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index",
+     "--src-prefix=a/", "--dst-prefix=b/", "--unified=3", "HEAD", "--"),
 )
 
-HARNESS = """import base64, hashlib, json, os, subprocess, sys
+PATCH_WORKSPACE = """import base64, hashlib, json, os, subprocess, sys
 from pathlib import Path
 
 root = Path('/work/repo')
@@ -37,24 +40,48 @@ git(initialize)
 git(unbundle)
 git((*checkout, base_commit))
 commit = git(head).decode('ascii').strip()
-source_path = root / 'cartons.py'
-if (commit != base_commit or git(status) or source_path.is_symlink()
-        or hashlib.sha256(source_path.read_bytes()).hexdigest() != baseline_sha256):
+if commit != base_commit or git(status) or git(('git', 'ls-files', '--others', '--ignored', '--exclude-standard', '-z')):
     sys.exit(41)
+"""
 
+APPLY_PATCH = """
 applied = None
 if candidate is not None:
-    validate, apply, whitespace, paths, diff = apply_commands
+    numstat, validate, apply, whitespace, paths, summary, clean_index, diff = apply_commands
     patch_bytes = candidate.encode('utf-8')
+    if hashlib.sha256(patch_bytes).hexdigest() != candidate_sha256:
+        sys.exit(40)
+    declared = []
+    for entry in git(numstat, patch_bytes, failure=40).split(b'\\0')[:-1]:
+        fields = entry.split(b'\\t', 2)
+        if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit():
+            sys.exit(40)
+        declared.append(fields[2])
+    permitted = {item.encode('utf-8') for item in allowed_paths}
+    if not declared or len(set(declared)) != len(declared) or not set(declared) <= permitted:
+        sys.exit(40)
+    for path in declared:
+        tree = git(('git', 'ls-tree', '-z', 'HEAD', '--', path.decode('utf-8')), failure=40)
+        if not tree.startswith((b'100644 blob ', b'100755 blob ')) or not tree.endswith(b'\\t' + path + b'\\0'):
+            sys.exit(40)
     git(validate, patch_bytes, failure=40)
     git(apply, patch_bytes, failure=40)
     git(whitespace, failure=40)
-    if git(paths) != b'cartons.py\\n':
+    if set(git(paths, failure=40).split(b'\\0')[:-1]) != set(declared) or git(summary, failure=40):
+        sys.exit(40)
+    git(clean_index, failure=40)
+    if git(('git', 'ls-files', '--others', '-z'), failure=40):
         sys.exit(40)
     applied = git(diff).decode('utf-8')
-    if applied != expected_diff:
+    if not applied or (expected_diff is not None and applied != expected_diff):
         sys.exit(40)
+"""
 
+HARNESS = PATCH_WORKSPACE + """
+source_path = root / 'cartons.py'
+if source_path.is_symlink() or hashlib.sha256(source_path.read_bytes()).hexdigest() != baseline_sha256:
+    sys.exit(41)
+""" + APPLY_PATCH + """
 source = source_path.read_bytes()
 source_hash = hashlib.sha256(source).hexdigest()
 if source_hash != expected_source_sha256:

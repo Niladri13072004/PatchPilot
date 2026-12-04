@@ -1,0 +1,112 @@
+name: GitHub PR lifecycle contract
+on:
+  push:
+    branches: [ci/github-pr-lifecycle]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-api.txt
+      - run: .venv/bin/python -B -m unittest discover -s tests -v
+  studio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements-api.txt
+          printf '%s\n' "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Install Studio and pinned Chromium
+        working-directory: studio
+        run: |
+          node --version
+          npm ci --include=dev
+          node node_modules/@playwright/test/cli.js --version
+          node node_modules/@playwright/test/cli.js install --with-deps chromium
+      - name: Type-check and lint Studio
+        working-directory: studio
+        run: npm run typecheck && npm run lint
+      - name: Test Studio against its SQLite-backed analysis API
+        working-directory: studio
+        run: node node_modules/@playwright/test/cli.js test --reporter=line
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: always()
+        with:
+          name: studio-browser-evidence
+          path: studio/test-results
+          if-no-files-found: warn
+          retention-days: 7
+  postgres-and-sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    permissions:
+      contents: read
+      actions: read
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: patchpilot_ci
+          POSTGRES_PASSWORD: disposable-ci-only
+          POSTGRES_DB: patch_ci
+        ports: ['5432/tcp']
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U patchpilot_ci -d patch_ci"
+          --health-interval 5s --health-timeout 4s --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-api.txt
+      - name: Build the isolated Linux runtime
+        run: |
+          docker info --format '{{.OSType}}' | grep -x linux
+          docker build -f Dockerfile.fixture -t patchpilot-fixture:milestones .
+          docker build -f Dockerfile.repository-verification -t patchpilot-replay:pr .
+          printf 'PATCHPILOT_SANDBOX_IMAGE=%s\n' "$(docker image inspect --format '{{.Id}}' patchpilot-replay:pr)" >> "$GITHUB_ENV"
+      - name: Run PostgreSQL and physical sandbox regressions
+        env:
+          PATCHPILOT_TEST_DATABASE_URL: postgresql+psycopg://patchpilot_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/patch_ci
+          PATCHPILOT_TEST_REAL_RUNTIME: '1'
+        run: |
+          DATABASE_URL="$PATCHPILOT_TEST_DATABASE_URL" .venv/bin/python -B -m alembic upgrade head
+          .venv/bin/python -B -m unittest discover -s tests -v
+      - name: Replay the approved PatchPilot repository repair
+        run: |
+          mkdir -p evidence
+          base=8dd8db4fd757ceafa867fc97b789a072d741bc78
+          approved=16fa266813e4e9f6607cb0a6ccfc8f5862b0d3f0
+          git merge-base --is-ancestor "$base" "$approved"
+          git update-ref refs/patchpilot/reference-base "$base"
+          git bundle create evidence/reference.bundle refs/patchpilot/reference-base
+          git diff --binary --no-ext-diff --abbrev=8 "$base" "$approved" -- patchpilot/ast_engine.py > evidence/candidate.patch
+          echo '312392a21a3c3e5857988cf55a0746fc587c43894af99bf8bb45834c718215e6  evidence/candidate.patch' | sha256sum -c
+          PYTHONPATH=. .venv/bin/python -B scripts/verify_repository_milestones.py --bundle evidence/reference.bundle --candidate evidence/candidate.patch --image "$PATCHPILOT_SANDBOX_IMAGE" --report evidence/verification.json
+      - name: Validate fresh Issue 2364 reproduction evidence and pinned localization
+        env:
+          DATABASE_URL: postgresql+psycopg://patchpilot_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/patch_ci
+          PATCHPILOT_2364_CI_RUN_ID: '47258228093'
+          PATCHPILOT_2364_CONTROLLER_SHA: 09c3ac5237db30d269d3a67b0a0a705efee98406
+          PATCHPILOT_2364_STATIC_ANALYSIS: '1'
+          PATCHPILOT_ACTIONS_READ_TOKEN: ${{ github.token }}
+        run: PYTHONPATH=. .venv/bin/python -B scripts/accept_ast_2364.py
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: always()
+        with:
+          name: authorized-repository-validation
+          path: |
+            evidence/verification.json
+            ast-acceptance.json
+          if-no-files-found: warn
+          retention-days: 7
