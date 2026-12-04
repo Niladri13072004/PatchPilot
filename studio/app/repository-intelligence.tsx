@@ -136,10 +136,12 @@ function ReportView({ result, target }: { result: AnalysisResult; target: Source
       {!!projects?.workspaces.length && <Rows caption="Monorepo workspaces" items={projects.workspaces} render={(item) => <>
         <strong>Workspace {item.root}</strong><span>{label(item.status)} · {item.members.join(", ") || "No resolved members"}</span>
         <Source target={target} at={item.evidence} /></>} />}
-      {!!projects?.metadata.length && <Rows caption="Manifest analysis" items={projects.metadata} render={(item) => <>
-        <Source target={target} at={item} /><span>{[item.status, ...(item.unresolved ?? [])].map(label).join(" · ")}</span></>} />}
-      <Rows caption="Workspace file coverage" items={result.inventory.files} render={(file) => <>
-        <Source target={target} at={file} /><span>{label(file.analysis_status)}{file.analysis_reason && ` · ${label(file.analysis_reason)}`}
+      {!!projects?.metadata.length && <><h4>Manifest analysis</h4><Rows caption="Manifest analysis" items={projects.metadata} render={(item) => <>
+        <Source target={target} at={item} /><span>{[item.status, ...(item.unresolved ?? [])].map(label).join(" · ")}</span></>} /></>}
+      <h4>AST file coverage</h4>
+      <Rows caption="AST file coverage" items={result.inventory.files} render={(file) => <>
+        <Source target={target} at={file} /><span>{label(file.analysis_status)}
+          {file.analysis_reason && ` · ${file.analysis_reason === "out_of_scope" ? "outside AST scope" : label(file.analysis_reason)}`}
           {file.language && ` · ${file.language}`}</span></>} />
     </Group>
     <Group title={`Symbols (${symbols.length})`}>
@@ -162,7 +164,7 @@ function ReportView({ result, target }: { result: AnalysisResult; target: Source
         <strong>{item.symbol}</strong>{item.path && <Source target={target} at={{ path: item.path, line: item.line }} />}
       </>} />}
     </Group>}
-    <Group title="Module dependencies" status={graph?.status ?? "unavailable"}>
+    <Group title="Module dependencies" status={graph ? `collection ${graph.status}` : "unavailable"}>
       {graph?.reason && <p>{label(graph.reason)}</p>}
       {graph && <p>{graph.module_edges.filter((edge) => edge.resolution !== "resolved").length} unresolved of {graph.module_edges.length} recorded edges.</p>}
       <Rows caption="Module dependencies" items={graph?.module_edges ?? []} render={moduleEdge} />
@@ -176,7 +178,7 @@ function ReportView({ result, target }: { result: AnalysisResult; target: Source
           {indexes.length > pageSize && <span>More incoming edges are listed above by source file.</span>}
         </>} />}
     </Group>
-    <Group title="Function calls" status={graph?.status ?? "unavailable"}>
+    <Group title="Function calls" status={graph ? `collection ${graph.status}` : "unavailable"}>
       {graph && <p>{graph.call_edges.filter((edge) => edge.resolution !== "resolved").length} unresolved of {graph.call_edges.length} recorded call sites.</p>}
       <Rows caption="Function calls" items={graph?.call_edges ?? []} render={callEdge} />
     </Group>

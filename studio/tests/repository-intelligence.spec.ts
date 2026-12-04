@@ -18,10 +18,12 @@ test("Studio displays persisted graph, test and document evidence for the select
   await expect(panel.getByRole("list", { name: "Detected projects" })).toContainText("TypeScript");
   await expect(panel.getByRole("list", { name: "Detected projects" })).toContainText("react");
   await expect(panel.getByRole("list", { name: "Monorepo workspaces" })).toContainText("apps/web");
+  await expect(panel.getByRole("list", { name: "AST file coverage" })).toContainText("outside AST scope");
   await open("Symbols");
   await panel.getByRole("textbox", { name: "Find a symbol or file" }).fill("studioRate");
   await expect(panel.getByRole("list", { name: "Symbols", exact: true })).toContainText("studioRate");
   await open("Module dependencies");
+  await expect(panel.locator("summary").filter({ hasText: "Module dependencies" })).toContainText("collection complete");
   await expect(panel.getByRole("list", { name: "Module dependencies" })).toContainText("unresolved relative");
   await open("Function calls");
   await expect(panel.getByRole("list", { name: "Function calls" })).toContainText("studioRate");
