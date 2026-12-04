@@ -13,7 +13,7 @@ MODULE_EXTENSIONS = ('.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs')
 UNSUPPORTED_SOURCE = frozenset(('.py', '.mts', '.cts'))
 FILE_STATES = ('parsed', 'skipped', 'unsupported', 'failed', 'truncated')
 TRUNCATION = {'depth_limit', 'file_size_limit', 'total_bytes_limit', 'parser_output_limit',
-              'analysis_timeout', 'analysis_output_limit', 'timeout', 'resource_limit',
+              'analysis_timeout', 'analysis_output_limit', 'timeout',
               'parser_resource_limit', 'resource_or_process_failure', 'flow_limit',
               'inventory_timeout', 'directory_entry_limit', 'inventory_file_limit'}
 SKIPS = {'excluded_directory', 'sensitive_filename', 'unsupported_file_type', 'special_file',
@@ -22,7 +22,7 @@ PARSE_STATES = {'ok', 'error', 'invalid_input', 'invalid_path', 'invalid_limits'
                 'resource_or_parse_error', 'process_error'} | TRUNCATION
 REPORT_REASONS = {'invalid_limits', 'ValueError', 'OSError', 'TimeoutError', 'WorkspaceAccessUnavailable',
                   'FileNotFoundError', 'PermissionError', 'ANALYZER_FAILED', 'NO_SUPPORTED_SOURCE_FILES',
-                  'ANALYSIS_EMPTY', 'LEGACY_ANALYSIS', 'InventoryLimitExceeded'} | TRUNCATION
+                  'ANALYSIS_EMPTY', 'LEGACY_ANALYSIS'} | TRUNCATION
 SYMBOL_KINDS = {'function', 'class', 'method', 'interface', 'type_alias', 'enum', 'variable', 'arrow_function'}
 RESOLUTIONS = {'resolved', 'unresolved_relative', 'escaped_specifier_unresolved', 'outside_workspace',
                'external_or_alias', 'local_export', 'dynamic_unresolved', 'commonjs_unresolved'}

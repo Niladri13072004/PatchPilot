@@ -34,7 +34,7 @@ export { x } from './x';
                          'dynamic_unresolved')
         self.assertEqual(parse_file('a.ts', 'function {', timeout_seconds=30)['parse_status'], 'error')
         self.assertEqual(parse_file('a.js', 'const a = 1;', max_nodes=1, timeout_seconds=30)['parse_status'],
-                         'resource_or_parse_error')
+                         'parser_resource_limit')
 
     def test_public_parse_is_isolated_and_bounded(self):
         self.assertEqual(parse_file('a.js', 'x' * 12, max_file_bytes=4)['parse_status'], 'file_size_limit')
@@ -123,7 +123,8 @@ export { x } from './x';
             self.assertEqual(report['files'][0]['imports'][0]['resolution'], 'outside_workspace')
             for limits in (ParserLimits(max_symbols=1), ParserLimits(max_imports=1)):
                 report = analyze_repository(root, parser_limits=limits)
-                self.assertEqual(report['files'][0]['parse_status'], 'resource_or_parse_error')
+                self.assertEqual(report['files'][0]['parse_status'], 'parser_resource_limit')
+                self.assertEqual(report['coverage']['counts']['truncated'], 1)
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'secure workspace analysis requires Linux openat2')
     def test_symlink_is_not_read(self):

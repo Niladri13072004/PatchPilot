@@ -35,6 +35,10 @@ IDENTIFIERS = {'identifier', 'property_identifier', 'private_property_identifier
 LITERALS = {'string', 'template_string', 'regex', 'comment', 'number', 'string_fragment', 'escape_sequence'}
 
 
+class ParserLimitExceeded(ValueError):
+    pass
+
+
 def _terms(node, boundary, budget=512):
     """Project identifiers only, without reading the source text between nodes."""
     stack, words = [node], []
@@ -122,7 +126,7 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
         node, parent, exported = stack.pop()
         visited += 1
         if visited > max_nodes:
-            raise ValueError('AST node limit exceeded')
+            raise ParserLimitExceeded('AST node limit exceeded')
         if (node.is_error or node.is_missing) and len(diagnostics) < 32:
             diagnostics.append({'kind': 'missing' if node.is_missing else 'syntax_error',
                                 'line': node.start_point.row + 1, 'column': node.start_point.column + 1})
@@ -154,7 +158,7 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                         symbols[-1].setdefault('flow', []).append(fact)
                         flow_count += 1
                 if len(symbols) > max_symbols:
-                    raise ValueError('AST symbol limit exceeded')
+                    raise ParserLimitExceeded('AST symbol limit exceeded')
                 if kind in {'class', 'function', 'method', 'arrow_function'}:
                     next_parent = label
         if node.type in {'import_statement', 'export_statement'}:
@@ -216,7 +220,7 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                                 'module': literal, 'dynamic': True,
                                 'resolution': 'commonjs_unresolved' if commonjs else 'dynamic_unresolved'})
         if len(imports) + len(exports) > max_imports:
-            raise ValueError('AST import/export limit exceeded')
+            raise ParserLimitExceeded('AST import/export limit exceeded')
         for child in reversed(node.named_children):
             stack.append((child, next_parent, exported if node.type not in SYMBOLS and
                           node.type not in {'function_expression', 'class', 'arrow_function'} else False))
@@ -353,6 +357,8 @@ def _serve_parser():
                                    max_symbols=limits['max_symbols'], max_imports=limits['max_imports'])
         for chunk in json.JSONEncoder(ensure_ascii=True, separators=(',', ':')).iterencode(output):
             sys.stdout.write(chunk)
-    except (ValueError, MemoryError, OSError, RuntimeError) as exc:
+    except (ParserLimitExceeded, MemoryError):
+        print(json.dumps({'path': request.get('path'), 'parse_status': 'parser_resource_limit'}))
+    except (ValueError, OSError, RuntimeError) as exc:
         print(json.dumps({'path': request.get('path'), 'parse_status': 'resource_or_parse_error',
                           'reason': type(exc).__name__}))

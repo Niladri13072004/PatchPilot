@@ -209,7 +209,7 @@ class WorkerStore(IntakeStore):
                 repository_analyses.c.workspace_attempt_id == attempt_id).with_for_update()).mappings().one_or_none()
             if record is None or record['base_commit_sha'] != target['base_commit_sha']:
                 raise IntakeError(409, 'ANALYSIS_STATE_INVALID', 'Analysis does not match this workspace')
-            scope = workspace.get('scope', {'kind': 'snapshot'})
+            scope = workspace.get('scope') or {'kind': 'snapshot'}
             if result.get('scope', scope) != scope or 'provenance' in result:
                 raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Analysis scope did not match the active workspace')
             try:

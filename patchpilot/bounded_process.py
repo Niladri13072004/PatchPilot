@@ -49,7 +49,7 @@ def run_bounded(command, script, env, timeout, *, max_stdout, max_stderr, cwd=No
                             raise OSError("Child stopped accepting input")
                         remaining = remaining[sent:]
             except BrokenPipeError:
-                pass  # Preserve the exit code when Docker rejects the start.
+                pass  # Preserve the exit code if the child exits before reading stdin.
             except OSError:
                 io_error.set()
                 stop()
