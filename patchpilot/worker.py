@@ -177,6 +177,7 @@ def localization_candidates(analysis, issue_title):
 
 def analyze_prepared_workspace(workspace, check, store, lease):
     """Persist the bounded result, then read it back under the lease for localization."""
+    from .analysis_report import analysis_report
     from .ast_engine import ParserLimits, InventoryLimits, analyze_repository
     existing = store.begin_repository_analysis(lease, workspace)
     if existing["status"] == "RUNNING":
@@ -193,9 +194,7 @@ def analyze_prepared_workspace(workspace, check, store, lease):
         except (OSError, ValueError, RuntimeError) as error:
             if isinstance(error, IntakeError):
                 raise
-            result = {"status": "error", "reason": "ANALYZER_FAILED", "files": []}
-        if result["status"] == "ok" and not result.get("files"):
-            result = {**result, "status": "error", "reason": "NO_SUPPORTED_SOURCE_FILES"}
+            result = analysis_report(reason="ANALYZER_FAILED", failed=True)
         check()
         store.finish_repository_analysis(lease, workspace, {**result, "scope": scope or {"kind": "snapshot"}})
     persisted = store.analysis_for_localization(lease, workspace)

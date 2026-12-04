@@ -6,6 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import or_, select
 
+from .analysis_report import MAX_REPORT_BYTES, SCHEMA_VERSION, legacy_report, navigation_facts, normalize_report, report_bytes
 from .fixture import canonical_json, sha256
 from .fixture_git import BASE_COMMIT
 from .intake_schema import execution_authorizations, issue_preflights, repair_sessions, session_events, worker_jobs
@@ -25,6 +26,7 @@ ARTIFACT_TTL = timedelta(days=7)
 EVENT_TTL = timedelta(days=30)
 MAX_GENERATIONS = 2
 TERMINAL = ("COMPLETED", "ERRORED", "CANCELLED")
+ANALYSIS_STATES = {'ok': 'COMPLETED', 'partial': 'PARTIAL', 'error': 'FAILED'}
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,31 @@ class Lease:
 
 def stale() -> IntakeError:
     return IntakeError(409, "STALE_LEASE", "The worker no longer owns this repair")
+
+
+def _analysis_binding(record, target_id):
+    return {'session_id':str(record['session_id']), 'job_id':str(record['job_id']),
+            'generation':record['generation'], 'workspace_attempt_id':str(record['workspace_attempt_id']),
+            'base_commit_sha':record['base_commit_sha'], 'target_id':target_id}
+
+
+def _seal_analysis(report, identity):
+    payload = {key: value for key, value in report.items() if key != 'provenance'}
+    sealed = {**payload, 'provenance':{**identity, 'report_sha256':sha256(canonical_json(payload))}}
+    if report_bytes(sealed) > MAX_REPORT_BYTES + 64 * 1024:
+        raise IntakeError(422, 'ANALYSIS_REPORT_LIMIT', 'Repository analysis exceeds its storage limit')
+    return sealed
+
+
+def _verify_analysis(record, target_id):
+    report = record['result']
+    if report is None or report.get('schema_version') is None:
+        return None if report is None else legacy_report(report)
+    identity = _analysis_binding(record, target_id)
+    if (report.get('schema_version') != SCHEMA_VERSION or record['status'] != ANALYSIS_STATES.get(report.get('status'))
+            or report != _seal_analysis(report, identity)):
+        raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'AST analysis integrity did not match this session')
+    return report
 
 
 class WorkerStore(IntakeStore):
@@ -72,12 +99,15 @@ class WorkerStore(IntakeStore):
                             repository_analyses.c.session_id == row["session_id"],
                             repository_analyses.c.base_commit_sha == target["base_commit_sha"])
                 analysis = connection.execute(select(repository_analyses).where(*criteria)).mappings().one_or_none()
-                if analysis is not None:
-                    localization = build_report(analysis, report, session["issue_title"], issue_description,
-                                                issue2364.SOURCE_BLOB)
-                    connection.execute(repository_analyses.update().where(*criteria).values(
-                        result={**(analysis["result"] or {}), "defect_localization": localization},
-                        updated_at=current))
+                if analysis is not None and analysis['result'] is not None:
+                    result = _verify_analysis(analysis, target["target_id"])
+                    if result.get('schema_version') == SCHEMA_VERSION:
+                        localization = build_report(analysis, report, session["issue_title"], issue_description,
+                                                    issue2364.SOURCE_BLOB)
+                        connection.execute(repository_analyses.update().where(*criteria).values(
+                            result=_seal_analysis({**result, "defect_localization": localization},
+                                                  _analysis_binding(analysis, target["target_id"])),
+                            updated_at=current))
             connection.execute(reproduction_reports.insert().values(
                 job_id=lease.job_id, generation=lease.generation, session_id=row["session_id"],
                 verdict=verdict, report=report, created_at=current))
@@ -132,18 +162,24 @@ class WorkerStore(IntakeStore):
             raise IntakeError(409, "EVIDENCE_SCOPE_MISMATCH", "Reproduction evidence did not match this session")
         return report
 
+    def _analysis_workspace(self, connection, row, lease, workspace):
+        target = session_view(connection.execute(session_select().where(
+            repair_sessions.c.id == row['session_id'])).mappings().one())['target']
+        attempt_id = UUID(str(workspace['attempt_id']))
+        record = connection.execute(select(workspaces.c.attempt_id).where(
+            workspaces.c.attempt_id == attempt_id, workspaces.c.job_id == lease.job_id,
+            workspaces.c.generation == lease.generation, workspaces.c.session_id == row['session_id'],
+            workspaces.c.status == 'IN_USE')).scalar_one_or_none()
+        fields = ('repository_id', 'repository', 'target_ref', 'base_commit_sha')
+        if (record is None or any(workspace.get(key) != target[key] for key in fields)
+                or UUID(str(workspace.get('session_id', row['session_id']))) != row['session_id']):
+            raise IntakeError(403, 'WORKSPACE_TARGET_MISMATCH', 'Analysis target differs from authorization')
+        return attempt_id, target
+
     def begin_repository_analysis(self, lease, workspace):
         with self._write() as connection:
             row, _, current = self._lease(connection, lease)
-            target = connection.execute(session_select().where(repair_sessions.c.id == row['session_id'])).mappings().one()
-            attempt_id = UUID(str(workspace['attempt_id']))
-            record = connection.execute(select(workspaces).where(
-                workspaces.c.attempt_id == attempt_id, workspaces.c.job_id == lease.job_id,
-                workspaces.c.generation == lease.generation, workspaces.c.session_id == row['session_id'],
-                workspaces.c.status == 'IN_USE')).mappings().one_or_none()
-            if record is None or (workspace['repository_id'], workspace['repository'], workspace['target_ref'], workspace['base_commit_sha']) != (
-                target['github_repository_id'], target['repository'], target['target_ref'], target['base_commit_sha']):
-                raise IntakeError(403, 'WORKSPACE_TARGET_MISMATCH', 'Analysis target differs from authorization')
+            attempt_id, target = self._analysis_workspace(connection, row, lease, workspace)
             existing = connection.execute(select(repository_analyses).where(
                 repository_analyses.c.job_id == lease.job_id,
                 repository_analyses.c.generation == lease.generation)).mappings().one_or_none()
@@ -164,55 +200,83 @@ class WorkerStore(IntakeStore):
             return {'status': 'RUNNING'}
 
     def finish_repository_analysis(self, lease, workspace, result):
-        if result.get('status') not in {'ok', 'partial', 'error'}:
-            raise ValueError('Invalid analysis status')
         with self._write() as connection:
             row, _, current = self._lease(connection, lease)
-            attempt_id = UUID(str(workspace['attempt_id']))
+            attempt_id, target = self._analysis_workspace(connection, row, lease, workspace)
             record = connection.execute(select(repository_analyses).where(
                 repository_analyses.c.job_id == lease.job_id, repository_analyses.c.generation == lease.generation,
                 repository_analyses.c.session_id == row['session_id'],
                 repository_analyses.c.workspace_attempt_id == attempt_id).with_for_update()).mappings().one_or_none()
-            if record is not None and record['status'] in {'COMPLETED', 'PARTIAL', 'FAILED'} and record['result'] == result:
-                return
-            if record is None or record['status'] != 'RUNNING':
+            if record is None or record['base_commit_sha'] != target['base_commit_sha']:
+                raise IntakeError(409, 'ANALYSIS_STATE_INVALID', 'Analysis does not match this workspace')
+            scope = workspace.get('scope', {'kind': 'snapshot'})
+            if result.get('scope', scope) != scope or 'provenance' in result:
+                raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Analysis scope did not match the active workspace')
+            try:
+                projected = normalize_report(result, scope)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                raise IntakeError(422, 'ANALYSIS_SCHEMA_UNSUPPORTED', 'Invalid repository analysis report') from None
+            if scope['kind'] == 'pinned_file' and any(
+                    fact['path'] != scope['path'] or (
+                        fact['parse_status'] == 'ok' and fact.get('source_sha256') != scope['source_sha256'])
+                    for fact in projected['files']):
+                raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Analysis facts did not match the pinned source')
+            verified = workspace.get('verified_files')
+            if verified is not None and any(
+                    fact['parse_status'] == 'ok' and (not fact.get('source_sha256')
+                                                     or fact['source_sha256'] != verified.get(fact['path']))
+                    for fact in projected['files']):
+                raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Analysis facts did not match the verified snapshot')
+            if record['status'] in {'COMPLETED', 'PARTIAL', 'FAILED'}:
+                existing = _verify_analysis(record, target['target_id'])
+                if existing is not None and {key: value for key, value in existing.items()
+                                             if key not in {'provenance', 'localization', 'defect_localization'}} == projected:
+                    return
+            if record['status'] != 'RUNNING':
                 raise IntakeError(409, 'ANALYSIS_STATE_INVALID', 'Analysis is not running')
-            state = {'ok': 'COMPLETED', 'partial': 'PARTIAL', 'error': 'FAILED'}[result['status']]
+            state = ANALYSIS_STATES[projected['status']]
             connection.execute(repository_analyses.update().where(
                 repository_analyses.c.job_id == lease.job_id, repository_analyses.c.generation == lease.generation
-            ).values(status=state, result=result, updated_at=current))
+            ).values(status=state, result=_seal_analysis(projected, _analysis_binding(record, target['target_id'])),
+                     updated_at=current))
 
     def analysis_for_localization(self, lease, workspace):
         with self._write() as connection:
             row, _, _ = self._lease(connection, lease)
+            attempt_id, target = self._analysis_workspace(connection, row, lease, workspace)
             result = connection.execute(select(repository_analyses).where(
                 repository_analyses.c.job_id == lease.job_id, repository_analyses.c.generation == lease.generation,
                 repository_analyses.c.session_id == row['session_id'],
-                repository_analyses.c.workspace_attempt_id == UUID(str(workspace['attempt_id'])),
+                repository_analyses.c.workspace_attempt_id == attempt_id,
                 repository_analyses.c.base_commit_sha == workspace['base_commit_sha'],
             )).mappings().one_or_none()
             if result is None or result['status'] not in {'COMPLETED', 'PARTIAL', 'FAILED'}:
                 raise IntakeError(409, 'ANALYSIS_STATE_INVALID', 'No finalized analysis for this lease and workspace')
-            return dict(result)
+            return {**result, 'result': _verify_analysis(result, target['target_id'])}
 
     def record_localization(self, lease, workspace, candidates):
         with self._write() as connection:
             row, _, current = self._lease(connection, lease)
+            attempt_id, target = self._analysis_workspace(connection, row, lease, workspace)
             criteria = (repository_analyses.c.job_id == lease.job_id,
                         repository_analyses.c.generation == lease.generation,
                         repository_analyses.c.session_id == row['session_id'],
-                        repository_analyses.c.workspace_attempt_id == UUID(str(workspace['attempt_id'])),
+                        repository_analyses.c.workspace_attempt_id == attempt_id,
                         repository_analyses.c.base_commit_sha == workspace['base_commit_sha'])
             record = connection.execute(select(repository_analyses).where(*criteria)).mappings().one_or_none()
             if record is None or record['status'] not in {'COMPLETED', 'PARTIAL'}:
                 raise IntakeError(409, 'ANALYSIS_STATE_INVALID', 'Localization requires persisted AST evidence')
-            report = record['result']
+            report = _verify_analysis(record, target['target_id'])
+            if not report or report.get('schema_version') != SCHEMA_VERSION:
+                raise IntakeError(409, 'ANALYSIS_SCHEMA_UNSUPPORTED', 'Reanalyze this workspace before localization')
+            candidates = navigation_facts(candidates)
             if 'localization' in report:
                 if report['localization'] == candidates:
                     return
                 raise IntakeError(409, 'ANALYSIS_CONFLICT', 'Localization already recorded')
             connection.execute(repository_analyses.update().where(*criteria).values(
-                result={**report, 'localization': candidates}, updated_at=current))
+                result=_seal_analysis({**report, 'localization': candidates}, _analysis_binding(record, target['target_id'])),
+                updated_at=current))
 
     def repository_analysis(self, principal, session_id, *, target_id=None):
         snapshot = self.session(principal, session_id, target_id=target_id)
@@ -226,7 +290,8 @@ class WorkerStore(IntakeStore):
                 raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'AST analysis did not match this session')
         if record is None:
             return None
-        return {**record, 'created_at': utc(record['created_at']).isoformat(),
+        return {**record, 'result': _verify_analysis(record, snapshot['target']['target_id']),
+                'created_at': utc(record['created_at']).isoformat(),
                 'updated_at': utc(record['updated_at']).isoformat()}
 
     def workspace_target(self, lease):

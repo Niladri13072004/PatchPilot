@@ -26,6 +26,12 @@ SECRET_NAMES = {'.env', '.npmrc', '.pypirc', '.netrc', 'credentials', 'id_rsa', 
 INSTRUCTIONS = {'agents.md', 'contributing.md', 'readme.md'}
 
 
+class InventoryLimitExceeded(ValueError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
 def inventory(root: Path, *, limits: InventoryLimits = InventoryLimits(), check=lambda: None, secure=True,
               verified_files=None, root_identity=None):
     """Inventory with confined access by default; insecure mode is for trusted input only."""
@@ -46,7 +52,7 @@ def inventory(root: Path, *, limits: InventoryLimits = InventoryLimits(), check=
     def checkpoint():
         check()
         if monotonic() - start > limits.timeout_seconds:
-            raise TimeoutError('Repository inventory timed out')
+            raise InventoryLimitExceeded('inventory_timeout', 'Repository inventory timed out')
 
     def walk(directory, depth, relative='.'):
         nonlocal total, count, visited
@@ -59,7 +65,7 @@ def inventory(root: Path, *, limits: InventoryLimits = InventoryLimits(), check=
                     checkpoint()
                     visited += 1
                     if visited > limits.max_files * 3 + 1:
-                        raise ValueError('Repository exceeds directory entry limit')
+                        raise InventoryLimitExceeded('directory_entry_limit', 'Repository exceeds directory entry limit')
                     children.append(item)
                 children.sort(key=lambda item: item.name)
         finally:
@@ -106,7 +112,7 @@ def inventory(root: Path, *, limits: InventoryLimits = InventoryLimits(), check=
                 continue
             count += 1
             if count > limits.max_files:
-                raise ValueError('Repository exceeds inventory file count limit')
+                raise InventoryLimitExceeded('inventory_file_limit', 'Repository exceeds inventory file count limit')
             ext = path.suffix.lower()
             lower = child.name.lower()
             test = (lower.startswith('test_') or lower.endswith(('.test.ts', '.test.tsx', '.test.js', '.test.jsx',
@@ -164,6 +170,9 @@ def inventory(root: Path, *, limits: InventoryLimits = InventoryLimits(), check=
             if (info.st_dev, info.st_ino) != root_identity:
                 raise ValueError('Workspace root differs from verified snapshot')
         walk(root, 0)
+    except InventoryLimitExceeded as error:
+        error.inventory = {'files': entries, 'analyzed_bytes': total, 'file_count': count}
+        raise
     finally:
         if root_fd is not None:
             os.close(root_fd)

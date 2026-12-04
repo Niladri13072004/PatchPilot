@@ -9,7 +9,11 @@ import subprocess
 import sys
 from time import monotonic
 
-from .repository_inventory import EXCLUDED, inventory, InventoryLimits
+from .analysis_report import (
+    MAX_REPORT_BYTES, MODULE_EXTENSIONS, UNSUPPORTED_SOURCE, analysis_report, report_bytes, safe_identifier, safe_path,
+)
+from .bounded_process import OutputLimitExceeded, run_bounded
+from .repository_inventory import EXCLUDED, inventory, InventoryLimitExceeded, InventoryLimits
 
 from tree_sitter import Language, Parser
 import tree_sitter
@@ -24,7 +28,31 @@ SYMBOLS = {
     'enum_declaration': 'enum', 'variable_declarator': 'variable',
 }
 MAX_FLOW_FACTS = 4096
-MODULE_EXTENSIONS = ('.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs')
+MAX_SOURCE_BYTES = 2 * 1024 * 1024
+MAX_REQUEST_BYTES = 6 * MAX_SOURCE_BYTES + 8192
+IDENTIFIERS = {'identifier', 'property_identifier', 'private_property_identifier', 'type_identifier',
+               'shorthand_property_identifier', 'shorthand_property_identifier_pattern'}
+LITERALS = {'string', 'template_string', 'regex', 'comment', 'number', 'string_fragment', 'escape_sequence'}
+
+
+def _terms(node, boundary, budget=512):
+    """Project identifiers only, without reading the source text between nodes."""
+    stack, words = [node], []
+    while stack:
+        current = stack.pop()
+        if current.start_byte >= boundary or current.type in LITERALS:
+            continue
+        if current.type in IDENTIFIERS:
+            if current.end_byte <= boundary and current.end_byte - current.start_byte <= 128:
+                word = safe_identifier(current.text.decode('utf-8'))
+                if word:
+                    budget -= len(word) + 1
+                    if budget < 0:
+                        break
+                    words.append(word)
+        else:
+            stack.extend(reversed(current.named_children))
+    return ' '.join(words)
 
 
 def _statement_facts(body, source):
@@ -49,12 +77,11 @@ def _statement_facts(body, source):
                 expression = expression.child_by_field_name('argument')
             function = (expression.child_by_field_name('function')
                         if expression is not None and expression.type == 'call_expression' else None)
-            callee = (source[function.start_byte:function.end_byte].decode('utf-8')
+            callee = (safe_identifier(source[function.start_byte:function.end_byte].decode('utf-8'))
                       if function is not None and function.type == 'identifier' and
                       function.end_byte - function.start_byte <= 128 else None)
-            excerpt = source[condition.start_byte:min(condition.end_byte, condition.start_byte + 192)]
             yield {'kind': 'early_return', 'line': line, 'value': value.type == 'true',
-                   'condition': excerpt.decode('utf-8', 'ignore'), 'callee': callee, 'negated': negated}
+                   'condition': _terms(condition, condition.end_byte, 192), 'callee': callee, 'negated': negated}
         elif statement.type == 'expression_statement' and statement.named_child_count == 1:
             expression = statement.named_child(0)
             if expression.type != 'call_expression':
@@ -66,8 +93,10 @@ def _statement_facts(body, source):
             member = function.child_by_field_name('property')
             if (receiver is not None and receiver.type == 'identifier' and member is not None
                     and member.type == 'property_identifier' and function.end_byte - function.start_byte <= 128):
-                yield {'kind': 'member_call', 'line': line, 'receiver': receiver.text.decode('utf-8'),
-                       'member': member.text.decode('utf-8')}
+                receiver_name = safe_identifier(receiver.text.decode('utf-8'))
+                member_name = safe_identifier(member.text.decode('utf-8'))
+                if receiver_name and member_name:
+                    yield {'kind': 'member_call', 'line': line, 'receiver': receiver_name, 'member': member_name}
 
 
 def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_imports=10000):
@@ -103,7 +132,9 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
         if node.type in SYMBOLS or (node.type in {'function_expression', 'class'} and exported) or default_arrow:
             name = node.child_by_field_name('name')
             if name is not None or exported:
-                label = source[name.start_byte:name.end_byte].decode('utf-8') if name else 'default'
+                label = (safe_identifier(name.text.decode('utf-8')) if name is not None
+                         and name.type in IDENTIFIERS else 'default' if name is None else None)
+                label = label or '[redacted]'
                 body = node.child_by_field_name('body')
                 end = min(body.start_byte if body else node.end_byte, node.start_byte + 512)
                 value = node.child_by_field_name('value')
@@ -113,7 +144,7 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                                 'start_line': node.start_point.row + 1, 'start_column': node.start_point.column + 1,
                                 'end_line': node.end_point.row + 1, 'end_column': node.end_point.column + 1,
                                 'exported': exported, 'parent': parent,
-                                'signature': source[node.start_byte:end].decode('utf-8', 'ignore').strip()})
+                                'signature': _terms(node, end)})
                 if kind in {'function', 'method', 'arrow_function'} and not has_error:
                     flow_body = value.child_by_field_name('body') if kind == 'arrow_function' and value else body
                     for fact in _statement_facts(flow_body, source):
@@ -166,16 +197,24 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                 result['kind'] = ('default' if 'default' in tokens else
                                   'star' if '*' in tokens or 'namespace_export' in tokens else
                                   'named' if specifiers else 'declaration')
+                if result['kind'] == 'default' and not specifiers:
+                    binding = node.child_by_field_name('value')
+                    if binding is not None and binding.type == 'identifier':
+                        specifiers.append({'name': binding.text.decode('utf-8'), 'alias': 'default'})
+            if any(child.type == 'type' for child in node.children):
+                result['type_only'] = True
             (imports if node.type == 'import_statement' else exports).append(result)
         if node.type == 'call_expression':
             func = node.child_by_field_name('function')
-            if func and func.type == 'import':
+            commonjs = func is not None and func.type == 'identifier' and func.text == b'require'
+            if func and (func.type == 'import' or commonjs):
                 arguments = node.child_by_field_name('arguments')
                 first = arguments.named_children[0] if arguments and arguments.named_child_count else None
                 literal = (source[first.start_byte + 1:first.end_byte - 1].decode('utf-8')
                            if first and first.type == 'string' else None)
                 imports.append({'path': path, 'line': node.start_point.row + 1,
-                                'module': literal, 'dynamic': True, 'resolution': 'dynamic_unresolved'})
+                                'module': literal, 'dynamic': True,
+                                'resolution': 'commonjs_unresolved' if commonjs else 'dynamic_unresolved'})
         if len(imports) + len(exports) > max_imports:
             raise ValueError('AST import/export limit exceeded')
         for child in reversed(node.named_children):
@@ -200,63 +239,19 @@ class ParserLimits:
     max_file_bytes: int = 256 * 1024
 
 
-def _memory_limit(size):
-    """Set a hard process memory limit before loading grammars into the parser."""
-    if os.name == 'posix':
-        import resource
-        if sys.platform.startswith('linux'):
-            # RLIMIT_AS constrains new mappings. Linux permits setting it below
-            # existing mappings, which can still serve allocations from free arenas.
-            pages = int(Path('/proc/self/statm').read_text(encoding='ascii').split()[0])
-            if pages * os.sysconf('SC_PAGE_SIZE') > size:
-                raise MemoryError('Parser already exceeds its address space budget')
-        resource.setrlimit(resource.RLIMIT_AS, (size, size))
-        return None
-    if os.name != 'nt':
-        raise RuntimeError('Memory limits are unavailable on this platform')
-    import ctypes
-    from ctypes import wintypes
-    class Basic(ctypes.Structure):
-        _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
-                    ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
-                    ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
-                    ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD),
-                    ('SchedulingClass', wintypes.DWORD)]
-    class Io(ctypes.Structure):
-        _fields_ = [(x, ctypes.c_uint64) for x in ('ReadOperationCount', 'WriteOperationCount',
-                    'OtherOperationCount', 'ReadTransferCount', 'WriteTransferCount', 'OtherTransferCount')]
-    class Extended(ctypes.Structure):
-        _fields_ = [('BasicLimitInformation', Basic), ('IoInfo', Io), ('ProcessMemoryLimit', ctypes.c_size_t),
-                    ('JobMemoryLimit', ctypes.c_size_t), ('PeakProcessMemoryUsed', ctypes.c_size_t),
-                    ('PeakJobMemoryUsed', ctypes.c_size_t)]
-    k = ctypes.WinDLL('kernel32', use_last_error=True)
-    k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-    k.CreateJobObjectW.restype = wintypes.HANDLE
-    k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    k.GetCurrentProcess.restype = wintypes.HANDLE
-    handle = k.CreateJobObjectW(None, None)
-    info = Extended()
-    info.BasicLimitInformation.LimitFlags = 0x100
-    info.ProcessMemoryLimit = size
-    if not handle or not k.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)) or not k.AssignProcessToJobObject(handle, k.GetCurrentProcess()):
-        raise OSError(ctypes.get_last_error(), 'Could not enforce parser memory limit')
-    return handle
-
-
 def parse_file(path, text, *, max_nodes=100000, max_symbols=10000, max_imports=10000,
                timeout_seconds=5, memory_bytes=256 * 1024 * 1024, max_file_bytes=256 * 1024):
     """Parse a bounded source string in an OS-limited child process."""
     limits = ParserLimits(timeout_seconds, memory_bytes, max_nodes, max_symbols, max_imports, max_file_bytes)
     if not isinstance(path, str) or not isinstance(text, str):
         return {'path': path if isinstance(path, str) else None, 'parse_status': 'invalid_input'}
-    relative = PurePosixPath(path)
-    if relative.is_absolute() or '..' in relative.parts or '\\' in path or ':' in path:
+    if not safe_path(path):
         return {'path': path, 'parse_status': 'invalid_path'}
     if min(limits.timeout_seconds, limits.memory_bytes, limits.max_nodes, limits.max_symbols,
            limits.max_imports, limits.max_file_bytes) <= 0:
         return {'path': path, 'parse_status': 'invalid_limits'}
-    if len(text) > limits.max_file_bytes or len(text.encode('utf-8')) > limits.max_file_bytes:
+    byte_limit = min(limits.max_file_bytes, MAX_SOURCE_BYTES)
+    if len(text) > byte_limit or len(text.encode('utf-8')) > byte_limit:
         return {'path': path, 'parse_status': 'file_size_limit'}
     request = json.dumps({'path': path, 'text': text, 'limits': asdict(limits)}, ensure_ascii=True)
     try:
@@ -267,19 +262,23 @@ def parse_file(path, text, *, max_nodes=100000, max_symbols=10000, max_imports=1
             package_root = str(Path(module.__file__).resolve().parent.parent)
             if package_root not in package_roots:
                 package_roots.append(package_root)
-        bootstrap = ("import runpy,sys;sys.path[:0]=sys.argv[1:];"
-                     "sys.argv=['patchpilot.ast_engine','--child'];"
-                     "runpy.run_module('patchpilot.ast_engine',run_name='__main__')")
+        bootstrap = ("import sys;sys.path[:0]=sys.argv[2:];"
+                     "from patchpilot.bounded_process import limit_process_memory;"
+                     "guard=limit_process_memory(int(sys.argv[1]));"
+                     "from patchpilot.ast_engine import _serve_parser;"
+                     "_serve_parser()")
         allowed = {'SYSTEMROOT', 'WINDIR', 'PATH', 'PATHEXT', 'TEMP', 'TMP', 'LANG', 'LC_ALL'}
         env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
-        result = subprocess.run([sys.executable, '-I', '-B', '-c', bootstrap, *package_roots],
-                                input=request, text=True, encoding='utf-8', capture_output=True,
-                                timeout=limits.timeout_seconds, check=False, cwd=package_roots[0], env=env)
+        result = run_bounded([sys.executable, '-I', '-B', '-c', bootstrap, str(limits.memory_bytes), *package_roots],
+                             request, env, limits.timeout_seconds, max_stdout=MAX_REPORT_BYTES,
+                             max_stderr=16 * 1024, cwd=package_roots[0])
         if result.returncode:
             return {'path': path, 'parse_status': 'resource_or_process_failure'}
         return json.loads(result.stdout)
     except subprocess.TimeoutExpired:
         return {'path': path, 'parse_status': 'timeout'}
+    except OutputLimitExceeded:
+        return {'path': path, 'parse_status': 'parser_output_limit'}
     except (OSError, ValueError):
         return {'path': path, 'parse_status': 'process_error'}
 
@@ -289,24 +288,30 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
     """Analyze inventoried source in isolated child processes; no repository code is run."""
     if min(parser_limits.timeout_seconds, parser_limits.memory_bytes, parser_limits.max_nodes,
            parser_limits.max_symbols, parser_limits.max_imports, parser_limits.max_file_bytes) <= 0:
-        return {'status': 'error', 'reason': 'invalid_limits', 'files': []}
+        return analysis_report(reason='invalid_limits', failed=True)
     deadline = monotonic() + inventory_limits.timeout_seconds
     try:
         catalog, texts = inventory(root, limits=inventory_limits, check=check, secure=True,
                                    verified_files=verified_files, root_identity=root_identity)
+    except InventoryLimitExceeded as exc:
+        return analysis_report(inventory=exc.inventory, reason=exc.reason, partial=True)
     except (OSError, ValueError, TimeoutError) as exc:
-        return {'status': 'error', 'reason': type(exc).__name__, 'files': []}
-    eligible = {path for path in texts if PurePosixPath(path).suffix.lower() in MODULE_EXTENSIONS}
+        return analysis_report(reason=type(exc).__name__, failed=True)
+    eligible = {path for path in texts if safe_path(path) and PurePosixPath(path).suffix.lower() in MODULE_EXTENSIONS}
+    if verified_files is not None:
+        seen = {item['path'] for item in catalog['files']}
+        missing = [{'path': path, 'skipped': 'unsafe_or_changed'} for path in sorted(verified_files)
+                   if path not in seen and PurePosixPath(path).suffix.lower() in (*MODULE_EXTENSIONS, *UNSUPPORTED_SOURCE)
+                   and not any(part.lower() in EXCLUDED for part in PurePosixPath(path).parts[:-1])]
+        catalog = {**catalog, 'files': [*catalog['files'], *missing]}
     files = []
     output_bytes = 0
-    for path, source in sorted(texts.items()):
-        if path not in eligible:
-            continue
+    for path in sorted(eligible):
+        source = texts[path]
         check()
         remaining = deadline - monotonic()
         if remaining <= 0:
-            files.append({'path': path, 'parse_status': 'analysis_timeout'})
-            return {'status': 'partial', 'inventory': catalog, 'files': files}
+            return analysis_report(files=files, inventory=catalog, reason='analysis_timeout', partial=True)
         record = parse_file(path, source, max_nodes=parser_limits.max_nodes,
                             max_symbols=parser_limits.max_symbols, max_imports=parser_limits.max_imports,
                             timeout_seconds=min(parser_limits.timeout_seconds, remaining),
@@ -329,31 +334,25 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
             item['resolution'] = 'resolved' if match else 'unresolved_relative'
             if match:
                 item['resolved_path'] = match
-        output_bytes += len(json.dumps(record, ensure_ascii=True, separators=(',', ':')))
-        if output_bytes > 4 * 1024 * 1024:
-            return {'status': 'partial', 'reason': 'analysis_output_limit', 'inventory': catalog, 'files': files}
+        output_bytes += report_bytes(record)
+        if output_bytes > MAX_REPORT_BYTES:
+            return analysis_report(files=files, inventory=catalog, reason='analysis_output_limit', partial=True)
         files.append(record)
-    excluded_source = any(PurePosixPath(item['path']).suffix.lower() in MODULE_EXTENSIONS and item['skipped'] in {
-        'file_size_limit', 'total_bytes_limit', 'non_utf8', 'binary', 'unsafe_or_changed'
-    } for item in catalog['files'] if item.get('skipped'))
-    if verified_files is not None:
-        excluded_source |= any(
-            path not in eligible and PurePosixPath(path).suffix.lower() in MODULE_EXTENSIONS and
-            len(PurePosixPath(path).parts) <= inventory_limits.max_depth + 1 and
-            not any(part.lower() in EXCLUDED for part in PurePosixPath(path).parts[:-1])
-            for path in verified_files)
-    return {'status': 'partial' if excluded_source or any(x['parse_status'] != 'ok' for x in files) else 'ok',
-            'inventory': catalog, 'files': files}
+    return analysis_report(files=files, inventory=catalog)
 
 
-if __name__ == '__main__' and sys.argv[1:] == ['--child']:
+def _serve_parser():
+    request = {}
     try:
-        request = json.load(sys.stdin)
+        raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+        if len(raw) > MAX_REQUEST_BYTES:
+            raise ValueError('Parser input exceeded its limit')
+        request = json.loads(raw)
         limits = request['limits']
-        guard = _memory_limit(limits['memory_bytes'])
         output = _parse_file_child(request['path'], request['text'], max_nodes=limits['max_nodes'],
                                    max_symbols=limits['max_symbols'], max_imports=limits['max_imports'])
-        print(json.dumps(output, ensure_ascii=True, separators=(',', ':')))
+        for chunk in json.JSONEncoder(ensure_ascii=True, separators=(',', ':')).iterencode(output):
+            sys.stdout.write(chunk)
     except (ValueError, MemoryError, OSError, RuntimeError) as exc:
         print(json.dumps({'path': request.get('path'), 'parse_status': 'resource_or_parse_error',
                           'reason': type(exc).__name__}))

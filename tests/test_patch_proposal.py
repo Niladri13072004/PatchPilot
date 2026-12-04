@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 
 from patchpilot import proposal, reproduction
+from patchpilot.analysis_report import analysis_report
 from patchpilot.ast_engine import parse_file
 from patchpilot.github import PublicRepository
 from patchpilot.intake_store import IntakeError, now
@@ -76,9 +77,10 @@ class PatchProposalTests(unittest.TestCase):
         self.store.begin_repository_analysis(lease, workspace)
         source = parse_file(PATH, source_text, timeout_seconds=30)
         digest = hashlib.sha256(source_text.encode()).hexdigest()
-        self.store.finish_repository_analysis(lease, workspace, {"status": "ok", "files": [source],
-            "scope": {"kind": "pinned_file", "path": PATH, "source_sha256": digest,
-                      "git_blob_sha": reproduction.SOURCE_BLOB}})
+        scope = {"kind": "pinned_file", "path": PATH, "source_sha256": digest,
+                 "git_blob_sha": reproduction.SOURCE_BLOB}
+        self.store.finish_repository_analysis(lease, {**workspace, "scope": scope},
+                                              analysis_report(files=[source], scope=scope))
         self.store.workspace_lease(lease, attempt, {"IN_USE"}, "CLEANED")
         raw = intake.artifact(source=digest)
         self.store.finish_reproduction(lease, *reproduction.validate_archive(*raw, intake.APPROVED, 1), DESCRIPTION)

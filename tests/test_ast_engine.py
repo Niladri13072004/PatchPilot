@@ -195,13 +195,83 @@ class ExtractionEdgeCases(unittest.TestCase):
         self.assertEqual(malformed['diagnostics'][0]['line'], 1)
         self.assertNotEqual(parse_file('not.json', '{}', timeout_seconds=30)['parse_status'], 'ok')
 
-    def test_dynamic_literal_is_preserved_without_false_static_resolution(self):
+    def test_dynamic_import_is_reported_without_preserving_the_raw_literal(self):
         catalog = {'files': [{'path': name, 'skipped': None} for name in ('main.js', 'dep.js')]}
         texts = {'main.js': 'void import("./dep");', 'dep.js': 'export const x = 1;'}
         with patch('patchpilot.ast_engine.inventory', return_value=(catalog, texts)):
             result = analyze_repository(Path.cwd(), parser_limits=ParserLimits(timeout_seconds=30))
         event, = next(item for item in result['files'] if item['path'] == 'main.js')['imports']
         self.assertTrue(event['dynamic'])
-        self.assertEqual(event['module'], './dep')
+        self.assertIsNone(event['module'])
         self.assertEqual(event['resolution'], 'dynamic_unresolved')
         self.assertNotIn('resolved_path', event)
+
+    def test_empty_unsupported_and_omitted_subtree_never_report_complete(self):
+        for files, texts, expected in [
+            ([], {}, 'empty'),
+            ([{'path':'only.py', 'skipped':None}], {'only.py':'pass'}, 'unsupported'),
+            ([{'path':'ok.ts', 'skipped':None}, {'path':'too/deep', 'skipped':'depth_limit'}],
+             {'ok.ts':'const value = 1;'}, 'partial'),
+        ]:
+            with self.subTest(expected=expected), patch('patchpilot.ast_engine.inventory',
+                                                       return_value=({'files': files}, texts)):
+                report = analyze_repository(Path.cwd())
+                self.assertEqual(report['schema_version'], 2)
+                self.assertEqual(report['coverage']['status'], expected)
+                self.assertNotEqual(report['status'], 'ok')
+                if expected == 'partial':
+                    self.assertEqual(report['coverage']['counts']['truncated'], 1)
+
+    def test_coverage_buckets_and_parser_output_limit(self):
+        rows = [
+            {'path':'ok.js', 'skipped':None}, {'path':'bad.ts', 'skipped':None},
+            {'path':'source.py', 'skipped':None}, {'path':'test.env', 'skipped':'sensitive_filename'},
+            {'path':'oversized.ts', 'skipped':'file_size_limit'},
+        ]
+        with patch('patchpilot.ast_engine.inventory', return_value=(
+                {'files': rows}, {'ok.js':'const a = 1;', 'bad.ts':'function {'})):
+            report = analyze_repository(Path.cwd())
+        self.assertEqual(report['coverage']['counts'],
+                         {'parsed':1, 'skipped':1, 'unsupported':1, 'failed':1, 'truncated':1})
+        with patch('patchpilot.ast_engine.MAX_REPORT_BYTES', 64):
+            result = parse_file('a.js', 'const a = 1;')
+        self.assertEqual(result['parse_status'], 'parser_output_limit')
+
+    def test_named_default_bindings_and_dependency_uncertainty(self):
+        source = """
+            import type { Shape } from './types';
+            const dep = require('./module');
+            function named() { return dep(); }
+            export default named;
+        """
+        facts = parse_file('main.ts', source)
+        self.assertEqual(facts['parse_status'], 'ok')
+        self.assertTrue(next(item for item in facts['symbols'] if item['name'] == 'named')['exported'])
+        self.assertTrue(facts['imports'][0]['type_only'])
+        self.assertEqual(facts['imports'][1]['resolution'], 'commonjs_unresolved')
+
+    def test_report_budget_omits_details_without_losing_truncation_counts(self):
+        from patchpilot.analysis_report import analysis_report, normalize_report, report_bytes
+        files = [{'path':f'file-{index}.ts', 'parse_status':'ok'} for index in range(25)]
+        with patch('patchpilot.analysis_report.MAX_REPORT_BYTES', 512):
+            report = analysis_report(files=files)
+        self.assertLessEqual(report_bytes(report), 512)
+        self.assertEqual(report['coverage']['counts']['truncated'], 25)
+        self.assertEqual(report['files'], [])
+        rebuilt = normalize_report(report, {'kind':'snapshot'})
+        self.assertEqual(rebuilt['coverage'], report['coverage'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'secure workspace analysis requires Linux openat2')
+    def test_real_depth_limited_workspace_is_explicitly_partial(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'visible.ts').write_text('const value = 1;', encoding='utf-8')
+            deeper = root / 'nested' / 'deeper'
+            deeper.mkdir(parents=True)
+            (deeper / 'omitted.ts').write_text('const unseen = 1;', encoding='utf-8')
+            report = analyze_repository(root, inventory_limits=InventoryLimits(max_depth=1))
+        self.assertEqual(report['coverage']['status'], 'partial')
+        self.assertEqual(report['coverage']['counts']['parsed'], 1)
+        self.assertEqual(report['coverage']['counts']['truncated'], 1)
+        skipped = next(item for item in report['inventory']['files'] if item['path'] == 'nested/deeper')
+        self.assertEqual(skipped['analysis_reason'], 'depth_limit')

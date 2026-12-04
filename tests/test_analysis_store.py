@@ -5,6 +5,7 @@ import unittest
 import test_worker_lifecycle
 from patchpilot.github import PublicRepository
 from patchpilot.fixture_git import BASE_COMMIT
+from patchpilot.analysis_report import analysis_report
 from patchpilot.intake_store import IntakeError
 from patchpilot.worker_store import Lease
 
@@ -47,7 +48,7 @@ class AnalysisStoreTests(unittest.TestCase):
             self.assertEqual(self.store.begin_repository_analysis(lease, workspace)['status'], 'RUNNING')
             with self.assertRaises(IntakeError):
                 self.store.finish_repository_analysis(Lease(lease.job_id, lease.generation, uuid4()), workspace, {'status':'ok'})
-            self.store.finish_repository_analysis(lease, workspace, {'status':'partial', 'files':[]})
+            self.store.finish_repository_analysis(lease, workspace, analysis_report(partial=True))
             with self.assertRaises(IntakeError):
                 self.store.finish_repository_analysis(lease, workspace, {'status':'ok'})
 
@@ -62,7 +63,7 @@ class AnalysisStoreTests(unittest.TestCase):
             self.store.workspace_lease(lease, attempt, {'DOWNLOADING'}, 'IN_USE')
             workspace = {'attempt_id': attempt, 'repository_id': 1, 'repository': 'test/cartons', 'target_ref': 'main', 'base_commit_sha': BASE_COMMIT}
             self.store.begin_repository_analysis(lease, workspace)
-            self.store.finish_repository_analysis(lease, workspace, {'status': 'partial', 'files': []})
+            self.store.finish_repository_analysis(lease, workspace, analysis_report(partial=True))
             response = self.client.get(f'/api/v1/repairs/{session}/analysis')
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()['analysis']['status'], 'PARTIAL')
@@ -72,20 +73,21 @@ class AnalysisStoreTests(unittest.TestCase):
     def test_worker_does_not_repair_on_failed_or_unsupported_analysis(self):
         from unittest.mock import Mock, patch
         from patchpilot.worker import repository_stage
-        for result, expected in [({'status': 'partial', 'files': []}, 'REPOSITORY_ANALYSIS_FAILED'),
-                                 ({'status': 'ok', 'files': []}, 'REPOSITORY_ANALYSIS_FAILED'),
-                                 ({'status': 'ok', 'files': [{'path': 'a.ts'}]}, 'REPOSITORY_REPAIR_NOT_SUPPORTED')]:
+        for result, expected in [(analysis_report(partial=True), 'REPOSITORY_ANALYSIS_FAILED'),
+                                 (analysis_report(), 'REPOSITORY_ANALYSIS_FAILED'),
+                                 (analysis_report(files=[{'path': 'a.ts', 'parse_status': 'ok'}]),
+                                  'REPOSITORY_REPAIR_NOT_SUPPORTED')]:
             with self.subTest(result=result), patch('patchpilot.ast_engine.analyze_repository', return_value=result):
                 store = Mock()
                 store.begin_repository_analysis.return_value = {'status': 'RUNNING'}
-                state = ('COMPLETED' if result['status'] == 'ok' and result['files'] else
+                state = ('COMPLETED' if result['status'] == 'ok' else
                          'PARTIAL' if result['status'] == 'partial' else 'FAILED')
                 store.analysis_for_localization.return_value = {'status': state, 'result': {'files': []}}
                 store.workspace_target.return_value = {'issue_title': 'Example issue'}
                 workspace = {'base_commit_sha': 'a' * 40, 'path': '/tmp/example'}
                 self.assertEqual(repository_stage(workspace, Mock(), store, Mock(), {}, Mock())[2], expected)
                 self.assertEqual(store.finish_repository_analysis.call_args.args[2]['status'],
-                                 'error' if not result['files'] and result['status'] == 'ok' else result['status'])
+                                 result['status'])
                 store.analysis_for_localization.assert_called_once()
 
 
@@ -106,3 +108,79 @@ class AnalysisStoreTests(unittest.TestCase):
             self.assertEqual(status, 'CANCELLED')
             with self.assertRaises(IntakeError):
                 self.store.finish_repository_analysis(lease, workspace, {'status': 'ok'})
+
+    def test_only_sanitized_bound_reports_can_be_persisted_or_replayed(self):
+        from sqlalchemy import select
+        from patchpilot.ast_engine import parse_file
+        from patchpilot.worker_schema import repository_analyses
+        import json
+
+        session = self.queue()
+        lease, _ = self.store.claim(self.worker)
+        attempt = uuid4()
+        root = Path(self.enterContext(TemporaryDirectory()))
+        repository = PublicRepository(1, 'test/cartons', 'main', BASE_COMMIT)
+        self.store.reserve_workspace(lease, attempt, root, repository)
+        self.store.workspace_lease(lease, attempt, {'DOWNLOADING'}, 'IN_USE')
+        workspace = {'attempt_id': attempt, 'session_id': session, 'repository_id': 1, 'repository': 'test/cartons',
+                     'target_ref': 'main', 'base_commit_sha': BASE_COMMIT}
+        self.store.begin_repository_analysis(lease, workspace)
+        canary = 'ghp_' + 'Synthetic' * 4
+        parsed = parse_file('src/a.js', f"""
+            import "{canary}";
+            const {canary} = 1;
+            const phrase = 'arbitrary_literal_canary';
+            function f() {{ if (phrase === 'guard_literal_canary') return false; }}
+        """)
+        self.assertEqual(parsed['parse_status'], 'ok')
+        report = analysis_report(files=[parsed])
+        report['files'][0]['raw_source'] = canary
+        for override in ({'base_commit_sha': 'f' * 40}, {'session_id': uuid4()}, {'repository_id': 42},
+                         {'attempt_id': uuid4()}):
+            with self.subTest(override=override), self.assertRaises(IntakeError):
+                self.store.finish_repository_analysis(lease, {**workspace, **override}, report)
+        self.store.finish_repository_analysis(lease, workspace, report)
+        self.store.record_localization(lease, workspace, [{'symbol':'f', 'path':'src/a.js', 'excerpt':canary}])
+        self.store.finish_repository_analysis(lease, workspace, report)
+        with self.assertRaises(IntakeError):
+            self.store.finish_repository_analysis(Lease(lease.job_id, lease.generation + 1, lease.worker_id),
+                                                  workspace, report)
+        with self.assertRaises(IntakeError):
+            self.store.finish_repository_analysis(lease, workspace, analysis_report())
+        with self.engine.connect() as connection:
+            stored = connection.scalar(select(repository_analyses.c.result))
+        self.assertEqual(stored['coverage']['status'], 'complete')
+        self.assertEqual(stored['provenance']['session_id'], str(session))
+        self.assertEqual(stored['provenance']['base_commit_sha'], BASE_COMMIT)
+        serialized = json.dumps(stored)
+        for forbidden in (canary, 'arbitrary_literal_canary', 'guard_literal_canary', 'raw_source', 'excerpt'):
+            self.assertNotIn(forbidden, serialized)
+
+        with self.engine.begin() as connection:
+            connection.execute(repository_analyses.update().values(result={**stored, 'files': []}))
+        response = self.client.get(f'/api/v1/repairs/{session}/analysis')
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()['error']['code'], 'EVIDENCE_SCOPE_MISMATCH')
+
+    def test_legacy_report_is_readable_with_unknown_coverage_and_no_source_excerpts(self):
+        from patchpilot.worker_schema import repository_analyses
+        session = self.queue()
+        lease, _ = self.store.claim(self.worker)
+        attempt = uuid4()
+        root = Path(self.enterContext(TemporaryDirectory()))
+        repository = PublicRepository(1, 'test/cartons', 'main', BASE_COMMIT)
+        self.store.reserve_workspace(lease, attempt, root, repository)
+        self.store.workspace_lease(lease, attempt, {'DOWNLOADING'}, 'IN_USE')
+        self.store.begin_repository_analysis(lease, {'attempt_id':attempt, **vars(repository)})
+        old = {'status':'ok', 'files':[{'path':'a.js', 'parse_status':'ok', 'symbols':[
+            {'name':'f', 'type':'variable', 'signature':"f = 'old_literal_canary'"}]}],
+            'defect_localization':{'reason':'old_literal_canary'}}
+        with self.engine.begin() as connection:
+            connection.execute(repository_analyses.update().values(status='COMPLETED', result=old))
+        response = self.client.get(f'/api/v1/repairs/{session}/analysis')
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('old_literal_canary', response.text)
+        result = response.json()['analysis']['result']
+        self.assertEqual(result['schema_version'], 1)
+        self.assertEqual(result['coverage']['status'], 'unknown')
+        self.assertEqual(result['files'][0]['symbols'][0]['name'], 'f')

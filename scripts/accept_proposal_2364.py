@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 
 from patchpilot import reproduction as ci
+from patchpilot.analysis_report import SCHEMA_VERSION
 from patchpilot.api import PreviewPolicy, create_app
 from patchpilot.fixture import sha256
 from patchpilot.github import GitHubClient, PublicRepository
@@ -25,8 +26,9 @@ def replay_linux_analysis(store, lease, recorded):
     """Replay a retained, trusted CI result in the disposable acceptance database."""
     report = json.loads(recorded.read_text(encoding="utf-8"))
     result = {key: value for key, value in report["result"].items()
-              if key not in {"localization", "defect_localization"}}
-    if report["status"] != "COMPLETED" or report["base_commit_sha"] != ci.BASE_SHA:
+              if key not in {"provenance", "localization", "defect_localization"}}
+    if (report["status"] != "COMPLETED" or report["base_commit_sha"] != ci.BASE_SHA
+            or result.get("schema_version") != SCHEMA_VERSION):
         raise ValueError("Expected the retained Linux report for the approved commit")
     repository = PublicRepository(ci.REPOSITORY_ID, ci.REPOSITORY, ci.BASE_SHA, ci.BASE_SHA)
     with prepared_workspace(store, lease, repository, uuid4(),

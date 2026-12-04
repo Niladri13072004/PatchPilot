@@ -19,6 +19,7 @@ from sqlalchemy import create_engine, select
 from patchpilot import reproduction as ci
 from patchpilot.api import create_app
 from patchpilot.ast_engine import parse_file
+from patchpilot.analysis_report import analysis_report
 from patchpilot.github import PublicIssue
 from patchpilot.github import PublicRepository
 from patchpilot.intake_schema import metadata as intake_schema, worker_jobs
@@ -215,9 +216,9 @@ function ambiguous() {
 """, timeout_seconds=30)
         self.assertEqual(source['parse_status'], 'ok')
         source_hash = source['source_sha256']
-        result = {'status': 'ok', 'files': [source],
-                  'scope': {'kind': 'pinned_file', 'path': source['path'],
-                            'source_sha256': source_hash, 'git_blob_sha': ci.SOURCE_BLOB}}
+        scope = {'kind': 'pinned_file', 'path': source['path'],
+                 'source_sha256': source_hash, 'git_blob_sha': ci.SOURCE_BLOB}
+        result = analysis_report(files=[source], scope=scope)
         description = 'A fresh Bridge reply works. A stale reply times out.'
         for matching in (False, True):
             with self.subTest(matching=matching), patch.dict(os.environ, {'PATCHPILOT_2364_STATIC_ANALYSIS': '1'}):
@@ -228,7 +229,7 @@ function ambiguous() {
                 self.store.reserve_workspace(lease, attempt, root, repository)
                 self.store.workspace_lease(lease, attempt, {'DOWNLOADING'}, 'IN_USE')
                 workspace = {'attempt_id': attempt, 'repository_id': ci.REPOSITORY_ID, 'repository': ci.REPOSITORY,
-                             'target_ref': ci.BASE_SHA, 'base_commit_sha': ci.BASE_SHA}
+                             'target_ref': ci.BASE_SHA, 'base_commit_sha': ci.BASE_SHA, 'scope': scope}
                 self.store.begin_repository_analysis(lease, workspace)
                 self.store.finish_repository_analysis(lease, workspace, result)
                 self.store.workspace_lease(lease, attempt, {'IN_USE'}, 'CLEANED')
@@ -291,7 +292,8 @@ function ambiguous() {
             self.store.begin_repository_analysis(old, {**workspace, 'attempt_id': attempt})
         self.store.begin_repository_analysis(lease, workspace)
         self.assertEqual(self.client.get(path).json()['analysis']['status'], 'RUNNING')
-        self.store.finish_repository_analysis(lease, workspace, {'status': 'ok', 'files': [{'path': 'extension/content.js'}]})
+        self.store.finish_repository_analysis(lease, workspace, analysis_report(
+            files=[{'path': 'extension/content.js', 'parse_status': 'ok'}]))
         self.store.record_localization(lease, workspace, [{'symbol': 'retry'}])
         with self.assertRaises(IntakeError):
             self.store.record_localization(old, {**workspace, 'attempt_id': attempt}, [])

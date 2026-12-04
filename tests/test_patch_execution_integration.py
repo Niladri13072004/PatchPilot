@@ -33,6 +33,20 @@ class TestSelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             select_tests(inventory, files, ["missing.js"], cases)
 
+    def test_incomplete_analysis_cannot_drop_approved_optional_tests(self):
+        inventory = {"files":[{"path":path} for path in ("src.js", "control.js", "uncertain.js")]}
+        cases = [{"id":"control", "path":"control.js", "covers":[], "required":True},
+                 {"id":"uncertain", "path":"uncertain.js", "covers":[], "required":False}]
+        for files, coverage in [
+            ([{"path":"uncertain.js", "parse_status":"error"}], None),
+            ([], {"status":"partial"}),
+        ]:
+            plan = select_tests(inventory, files, ["src.js"], cases, coverage=coverage)
+            self.assertEqual([(item["id"], item["reason"]) for item in plan["selected"]],
+                             [("control", "required"), ("uncertain", "incomplete_analysis")])
+            with self.assertRaises(ValueError):
+                select_tests(inventory, files, ["src.js"], cases, coverage=coverage, limit=1)
+
     def test_replay_redacts_output_in_both_published_evidence_fields(self):
         canary = "sk-" + "syntheticCanary" * 3
         applied = "a" * 64
