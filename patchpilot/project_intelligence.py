@@ -23,7 +23,7 @@ WORKSPACE_FIELDS = {'workspaces', 'tool.uv.workspace'}
 UNRESOLVED = {'ambiguous_target', 'unresolved_target', 'unsupported_entry_shape', 'unsupported_workspace_pattern',
               'workspace_member_missing', 'workspace_overlap', 'unresolved_tsconfig_inheritance',
               'unresolved_build_backend', 'unsupported_metadata_shape', 'custom_scripts', 'reference_limit',
-              'dynamic_project_metadata', 'unsupported_python_entry_points'}
+              'dynamic_project_metadata', 'unsupported_python_entry_points', 'unresolved_path_aliases'}
 SOURCE_LANGUAGES = {'.py': 'Python', '.ts': 'TypeScript', '.tsx': 'TypeScript', '.mts': 'TypeScript',
                     '.cts': 'TypeScript', '.js': 'JavaScript', '.jsx': 'JavaScript', '.mjs': 'JavaScript',
                     '.cjs': 'JavaScript'}
@@ -132,6 +132,12 @@ def parse_metadata(path, text):
         if {'extends', 'references'} & data.keys():
             unresolved.append('unresolved_tsconfig_inheritance')
             result.pop('ts_target', None)
+        if 'paths' in options or {'extends', 'references'} & data.keys():
+            aliases = _alias_rules(data, options)
+            if aliases is None:
+                unresolved.append('unresolved_path_aliases')
+            # The analyzer consumes these private rules before project report projection.
+            result['path_aliases'] = aliases
     else:
         project = table(data.get('project', {}))
         dynamic = project.get('dynamic', [])
@@ -184,6 +190,36 @@ def _workspace_pattern(value):
     if parts.count('*') <= 1 and all(part == '*' or re.fullmatch(r'(?!\.{1,2}$)[A-Za-z0-9_.@-]+', part) for part in parts):
         return parts
     return None
+
+
+def _alias_rules(config, options):
+    if {'extends', 'references', 'files', 'include', 'exclude'} & config.keys():
+        return None
+    aliases = options.get('paths')
+    base = options.get('baseUrl', '.')
+    if (not isinstance(base, str) or len(base) > 256 or not isinstance(aliases, dict)
+            or len(aliases) > REFERENCE_LIMIT):
+        return None
+
+    def valid(value, wildcard=False):
+        if not isinstance(value, str) or not 0 < len(value) <= 256:
+            return False
+        parts = value.removeprefix('./').split('/')
+        if wildcard and parts[-1] == '*':
+            parts = parts[:-1]
+        return bool(parts) and all(part not in {'.', '..'} and re.fullmatch(r'[A-Za-z0-9@_.$-]+', part)
+                                   for part in parts)
+
+    if base != '.' and not valid(base):
+        return None
+    rules = {}
+    for pattern, targets in sorted(aliases.items()):
+        if (not valid(pattern, wildcard=True) or not isinstance(targets, list) or not 0 < len(targets) <= 4
+                or any(not valid(target, wildcard=True) or target.count('*') != pattern.count('*')
+                       for target in targets)):
+            return None
+        rules[pattern] = targets
+    return {'base': base, 'rules': rules}
 
 
 def _root(path):

@@ -249,7 +249,8 @@ addopts = "arbitrary_value_canary"
         attempt = uuid4()
         root = Path(self.enterContext(TemporaryDirectory()))
         files = {'pyproject.toml': b'[project]\ndependencies=["flask"]\n',
-                 'api.py': b'def locate(item): return item\nraise RuntimeError("must never execute")\n'}
+                 'api.py': b'def locate(item): return item\ndef dispatch(): return locate(1)\n'
+                           b'raise RuntimeError("must never execute")\n'}
         for path, payload in files.items():
             (root / path).write_bytes(payload)
         repository = PublicRepository(1, 'test/cartons', 'main', BASE_COMMIT)
@@ -267,3 +268,44 @@ addopts = "arbitrary_value_canary"
         self.assertEqual(report['files'][0]['symbols'][0]['name'], 'locate')
         self.assertEqual(report['project_intelligence']['projects'][0]['frameworks'][0]['name'], 'flask')
         self.assertEqual(report['provenance']['session_id'], str(session))
+        edge, = [item for item in report['relationship_graph']['call_edges'] if item['resolution'] == 'resolved']
+        first, second = report['files'][0]['symbols']
+        self.assertEqual((edge['callee_id'], edge['caller_id']), (first['symbol_id'], second['symbol_id']))
+        self.assertEqual(edge['evidence']['source_sha256'], workspace['verified_files']['api.py'])
+
+    def test_relationship_report_requires_verified_bytes_and_a_current_lease(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from patchpilot.ast_engine import analyze_repository
+
+        session = self.queue()
+        lease, _ = self.store.claim(self.worker)
+        attempt = uuid4()
+        root = Path(self.enterContext(TemporaryDirectory()))
+        repository = PublicRepository(1, 'test/cartons', 'main', BASE_COMMIT)
+        self.store.reserve_workspace(lease, attempt, root, repository)
+        self.store.workspace_lease(lease, attempt, {'DOWNLOADING'}, 'IN_USE')
+        workspace = {'attempt_id': attempt, 'session_id': session, **vars(repository)}
+        self.store.begin_repository_analysis(lease, workspace)
+        paths = {'a.js': 'export function f() {}', 'b.js': "import {f} from './a'; export function g(){f()}"}
+        with patch('patchpilot.ast_engine.inventory', return_value=({'files':[{'path': path} for path in paths]}, paths)):
+            report = analyze_repository(root)
+        snapshot = {file['path']: file['source_sha256'] for file in report['files']}
+        with self.assertRaisesRegex(IntakeError, 'verified snapshot'):
+            self.store.finish_repository_analysis(lease, workspace, report)
+        with self.assertRaisesRegex(IntakeError, 'verified snapshot'):
+            self.store.finish_repository_analysis(lease, {**workspace, 'verified_files': {
+                **snapshot, 'b.js': 'e' * 64}}, report)
+        workspace['verified_files'] = snapshot
+        changed = deepcopy(report)
+        changed['relationship_graph']['module_edges'][0]['to'] = 'b.js'
+        with self.assertRaises(IntakeError):
+            self.store.finish_repository_analysis(lease, workspace, changed)
+        self.store.finish_repository_analysis(lease, workspace, report)
+        self.store.finish_repository_analysis(lease, workspace, report)
+        with self.assertRaises(IntakeError):
+            self.store.finish_repository_analysis(Lease(lease.job_id, lease.generation + 1, lease.worker_id),
+                                                  workspace, report)
+        response = self.client.get(f'/api/v1/repairs/{session}/analysis')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['analysis']['result']['relationship_graph'], report['relationship_graph'])

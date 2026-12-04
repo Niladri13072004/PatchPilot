@@ -1,0 +1,59 @@
+{
+  "typescript": {
+    "files": {
+      "tsconfig.json": "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@api/*\":[\"src/*\"]}}}",
+      "src/entry.ts": "export default function original() {}\nexport function runNamed() {}\nexport const value = 1;\n",
+      "src/types.ts": "export interface Options {}\nexport interface Model {}\n",
+      "barrel.ts": "export { default, runNamed as run } from '@api/entry';\nexport type { Options } from './src/types';\n",
+      "consumer.ts": "import start, { run as via, type Options } from './barrel';\nimport type { Model } from '@api/types';\nimport * as ns from '@api/entry';\nfunction target() {}\nexport function outer(target: () => void) {\n  target();\n  { const target = () => 0; target(); }\n  via();\n  start();\n  ns.runNamed();\n  Options();\n  Model();\n  Reflect.apply(via, null, []);\n  ns['runNamed']();\n}\nexport function peer() { target(); }\nfunction duplicate() { function target() {} target(); }\n"
+    },
+    "focus": "consumer.ts",
+    "calls": [
+      [6, "unresolved_binding", "outer", null], [7, "resolved", "outer", "consumer.ts:7:target"],
+      [8, "resolved", "outer", "src/entry.ts:2:runNamed"], [9, "resolved", "outer", "src/entry.ts:1:original"],
+      [10, "resolved", "outer", "src/entry.ts:2:runNamed"], [11, "type_only", "outer", null],
+      [12, "type_only", "outer", null], [13, "dynamic_unresolved", "outer", null],
+      [14, "dynamic_unresolved", "outer", null], [16, "resolved", "peer", "consumer.ts:4:target"],
+      [17, "resolved", "duplicate", "consumer.ts:17:target"]
+    ]
+  },
+  "commonjs": {
+    "files": {
+      "named.cjs": "function named() {}\nexports.named = named;\n",
+      "default.cjs": "function start() {}\nmodule.exports = start;\n",
+      "mutable.cjs": "function first() {}\nexports.first = first;\nObject.assign(exports, other);\n",
+      "consumer.cjs": "const {named: alias} = require('./named.cjs');\nconst ns = require('./named.cjs');\nconst start = require('./default.cjs');\nconst mutate = require('./mutable.cjs');\nfunction callAll() {\n  alias();\n  ns.named();\n  start();\n  mutate.first();\n  require(nameFromUser);\n}\nfunction shadow(require) { require('./named.cjs'); }\n"
+    },
+    "focus": "consumer.cjs",
+    "calls": [
+      [6, "resolved", "callAll", "named.cjs:1:named"], [7, "resolved", "callAll", "named.cjs:1:named"],
+      [8, "resolved", "callAll", "default.cjs:1:start"], [9, "dynamic_unresolved", "callAll", null],
+      [10, "unresolved_binding", "callAll", null], [12, "unresolved_binding", "shadow", null]
+    ]
+  },
+  "cycles": {
+    "files": {
+      "cycle-a.js": "export * from './cycle-b';\nexport function a() {}\n",
+      "cycle-b.js": "export * from './cycle-a';\nexport function b() {}\n",
+      "more.js": "export function a() {}\n",
+      "conflicts.js": "export * from './cycle-a';\nexport * from './more';\n",
+      "app.js": "import { b, missing } from './cycle-a';\nimport { a } from './conflicts';\nfunction open() {\n  b();\n  missing();\n  a();\n}\n"
+    },
+    "focus": "app.js",
+    "calls": [
+      [4, "resolved", "open", "cycle-b.js:2:b"], [5, "circular_unresolved", "open", null],
+      [6, "ambiguous", "open", null]
+    ]
+  },
+  "python": {
+    "files": {
+      "local.py": "def fn(): pass\ndef outer(fn):\n    fn()\n    def same(): pass\n    same()\ndef peer():\n    fn()\n    getattr(plugin, 'raw_secret_literal_canary')()\nclass Class:\n    def method(self):\n        fn()\n"
+    },
+    "focus": "local.py",
+    "calls": [
+      [3, "unresolved_binding", "outer", null], [5, "resolved", "outer", "local.py:4:same"],
+      [7, "resolved", "peer", "local.py:1:fn"], [8, "dynamic_unresolved", "peer", null],
+      [8, "dynamic_unresolved", "peer", null], [11, "resolved", "method", "local.py:1:fn"]
+    ]
+  }
+}

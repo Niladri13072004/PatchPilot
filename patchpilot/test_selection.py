@@ -9,7 +9,8 @@ def select_tests(inventory, files, changed_paths, approved_cases, *, limit=32, c
     if not changed or not changed <= available:
         raise ValueError("Changed files are outside the approved inventory")
     unresolved = {"dynamic_unresolved", "commonjs_unresolved", "unresolved_relative",
-                  "outside_workspace", "escaped_specifier_unresolved"}
+                  "outside_workspace", "escaped_specifier_unresolved", "ambiguous", "shadowed",
+                  "alias_unresolved", "target_unparsed"}
     incomplete = (coverage is not None and coverage.get("status") != "complete" or any(
         file.get("parse_status") != "ok" or any(
             edge.get("resolution") in unresolved for edge in file.get("imports", []) + file.get("exports", []))

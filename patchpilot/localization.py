@@ -38,7 +38,8 @@ def search_symbols(result, query, limit=12):
                             path, symbol['start_line'], name)
                     yield rank, {'path': path, 'symbol': name, 'kind': symbol['type'],
                                  'line': symbol['start_line'], 'end_line': symbol['end_line'],
-                                 'exported': symbol['exported'], 'matched_terms': sorted(matched | path_matches)}
+                                 'exported': symbol['exported'], 'matched_terms': sorted(matched | path_matches),
+                                 **({'symbol_id': symbol['symbol_id']} if 'symbol_id' in symbol else {})}
 
     return [hit for _, hit in nsmallest(limit, hits(), key=lambda item: item[0])]
 
@@ -46,6 +47,20 @@ def search_symbols(result, query, limit=12):
 def module_navigation(result, paths, limit=12):
     """Read resolved import and re-export edges in both directions."""
     navigation = {path: {'dependencies': [], 'dependents': []} for path in paths}
+
+    def add(edge):
+        for path, field in ((edge['from'], 'dependencies'), (edge['to'], 'dependents')):
+            if path in navigation and len(navigation[path][field]) < limit:
+                navigation[path][field].append(edge)
+
+    graph = result.get('relationship_graph')
+    if graph and graph['status'] == 'complete':
+        for edge in graph['module_edges']:
+            if edge['resolution'] == 'resolved':
+                add({'from': edge['from'], 'to': edge['to'], 'line': edge['evidence']['line'],
+                     'kind': 'reexport' if edge['kind'] == 'reexport' else 'import'})
+        return navigation
+
     for file in result.get('files', []):
         if file.get('parse_status') != 'ok':
             continue
@@ -57,10 +72,7 @@ def module_navigation(result, paths, limit=12):
                 target = item['resolved_path']
                 edge = {'from': path, 'to': target, 'line': item['line'],
                         'kind': 'import' if kind == 'imports' else 'reexport'}
-                if path in navigation and len(navigation[path]['dependencies']) < limit:
-                    navigation[path]['dependencies'].append(edge)
-                if target in navigation and len(navigation[target]['dependents']) < limit:
-                    navigation[target]['dependents'].append(edge)
+                add(edge)
     return navigation
 
 

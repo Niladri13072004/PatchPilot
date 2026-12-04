@@ -242,6 +242,7 @@ class ExtractionEdgeCases(unittest.TestCase):
         source = """
             import type { Shape } from './types';
             const dep = require('./module');
+            const runtime = require(suppliedName);
             function named() { return dep(); }
             export default named;
         """
@@ -249,7 +250,8 @@ class ExtractionEdgeCases(unittest.TestCase):
         self.assertEqual(facts['parse_status'], 'ok')
         self.assertTrue(next(item for item in facts['symbols'] if item['name'] == 'named')['exported'])
         self.assertTrue(facts['imports'][0]['type_only'])
-        self.assertEqual(facts['imports'][1]['resolution'], 'commonjs_unresolved')
+        self.assertEqual(facts['imports'][1]['resolution'], 'unresolved_relative')
+        self.assertEqual(facts['imports'][2]['resolution'], 'commonjs_unresolved')
 
     def test_report_budget_omits_details_without_losing_truncation_counts(self):
         from patchpilot.analysis_report import analysis_report, normalize_report, report_bytes

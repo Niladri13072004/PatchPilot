@@ -111,7 +111,7 @@ class ProjectIntelligenceTests(unittest.TestCase):
         rows = {item['path']: item for item in projects['metadata']}
         self.assertEqual(rows['bad/package.json']['status'], 'failed')
         self.assertEqual(rows['bad/tsconfig.json']['status'], 'failed')
-        self.assertEqual(rows['tsconfig.json']['unresolved'], ['unresolved_tsconfig_inheritance'])
+        self.assertEqual(rows['tsconfig.json']['unresolved'], ['unresolved_path_aliases', 'unresolved_tsconfig_inheritance'])
         self.assertEqual(rows['pyproject.toml']['unresolved'], ['ambiguous_target','unresolved_build_backend'])
         self.assertEqual(rows['package.json']['unresolved'], ['unsupported_entry_shape', 'unsupported_workspace_pattern',
                                                               'workspace_member_missing'])

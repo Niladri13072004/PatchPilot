@@ -229,6 +229,9 @@ class WorkerStore(IntakeStore):
                     and any(row['path'] != scope['path'] for row in projected['inventory']['files'])):
                 raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Project evidence exceeded the pinned source scope')
             verified = workspace.get('verified_files')
+            if 'relationship_graph' in projected and verified is None and any(
+                    projected['relationship_graph'][field] for field in ('module_edges', 'export_edges', 'call_edges')):
+                raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Relationship evidence requires a verified snapshot')
             if verified is not None:
                 parsed = {fact['path']: fact.get('source_sha256') for fact in projected['files']
                           if fact['parse_status'] == 'ok'}
@@ -295,7 +298,7 @@ class WorkerStore(IntakeStore):
             report = _verify_analysis(record, target['target_id'])
             if not report or report.get('schema_version') != SCHEMA_VERSION:
                 raise IntakeError(409, 'ANALYSIS_SCHEMA_UNSUPPORTED', 'Reanalyze this workspace before localization')
-            candidates = navigation_facts(candidates)
+            candidates = navigation_facts(candidates, report)
             if 'localization' in report:
                 if report['localization'] == candidates:
                     return

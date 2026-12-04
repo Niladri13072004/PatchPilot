@@ -14,8 +14,10 @@ from .analysis_report import (
     analysis_report, report_bytes, safe_identifier, safe_path,
 )
 from .bounded_process import OutputLimitExceeded, run_bounded
+from .lexical_relationships import analyze_javascript_relationships
 from .project_intelligence import METADATA_LIMIT, METADATA_NAMES, is_metadata, parse_metadata, resolve_metadata
 from .python_analysis import parse_python, resolve_python_relative
+from .repository_graph import build_relationships, configured_alias, module_candidates
 from .repository_inventory import EXCLUDED, inventory, InventoryLimitExceeded, InventoryLimits
 
 from tree_sitter import Language, Parser
@@ -33,6 +35,7 @@ SYMBOLS = {
 MAX_FLOW_FACTS = 4096
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_BYTES = 6 * MAX_SOURCE_BYTES + 8192
+MAX_LEXICAL_BYTES = 2 * 1024 * 1024
 IDENTIFIERS = {'identifier', 'property_identifier', 'private_property_identifier', 'type_identifier',
                'shorthand_property_identifier', 'shorthand_property_identifier_pattern'}
 LITERALS = {'string', 'template_string', 'regex', 'comment', 'number', 'string_fragment', 'escape_sequence'}
@@ -115,7 +118,8 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
         facts = (parse_metadata(path, text) if is_metadata(path) else
                  parse_python(path, text, ParserLimitExceeded, max_nodes=max_nodes,
                               max_symbols=max_symbols, max_imports=max_imports))
-        return {'path': path, 'source_sha256': sha256(text.encode('utf-8')).hexdigest(), **facts}
+        return {'path': path, 'source_sha256': sha256(text.encode('utf-8')).hexdigest(),
+                'source_line_count': text.count('\n') + text.count('\r') - text.count('\r\n') + 1, **facts}
     if suffix in {'.ts', '.tsx'}:
         grammar = tree_sitter_typescript.language_tsx if suffix == '.tsx' else tree_sitter_typescript.language_typescript
     elif suffix in {'.js', '.jsx', '.mjs', '.cjs'}:
@@ -151,6 +155,7 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                 end = min(body.start_byte if body else node.end_byte, node.start_byte + 512)
                 value = node.child_by_field_name('value')
                 kind = ('arrow_function' if default_arrow or (value and value.type == 'arrow_function') else
+                        'function' if value and value.type in {'function_expression', 'generator_function'} else
                         SYMBOLS.get(node.type, 'function' if node.type == 'function_expression' else 'class'))
                 symbols.append({'name': label, 'type': kind, 'path': path,
                                 'start_line': node.start_point.row + 1, 'start_column': node.start_point.column + 1,
@@ -158,7 +163,8 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                                 'exported': exported, 'parent': parent,
                                 'signature': _terms(node, end)})
                 if kind in {'function', 'method', 'arrow_function'} and not has_error:
-                    flow_body = value.child_by_field_name('body') if kind == 'arrow_function' and value else body
+                    flow_body = (value.child_by_field_name('body') if value and value.type in {
+                        'arrow_function', 'function_expression', 'generator_function'} else body)
                     for fact in _statement_facts(flow_body, source):
                         if flow_count >= MAX_FLOW_FACTS:
                             flow_truncated = True
@@ -188,19 +194,22 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                                 alias = spec.child_by_field_name('alias')
                                 if original:
                                     specifiers.append({'name': source[original.start_byte:original.end_byte].decode('utf-8'),
-                                                       'alias': source[alias.start_byte:alias.end_byte].decode('utf-8') if alias else None})
+                                                       'alias': source[alias.start_byte:alias.end_byte].decode('utf-8') if alias else None,
+                                                       **({'type_only': True} if any(child.type == 'type' for child in spec.children) else {})})
                 if clause.type == 'export_clause':
                     for spec in clause.named_children:
                         original = spec.child_by_field_name('name')
                         alias = spec.child_by_field_name('alias')
                         if original:
                             specifiers.append({'name': source[original.start_byte:original.end_byte].decode('utf-8'),
-                                               'alias': source[alias.start_byte:alias.end_byte].decode('utf-8') if alias else None})
+                                               'alias': source[alias.start_byte:alias.end_byte].decode('utf-8') if alias else None,
+                                               **({'type_only': True} if any(child.type == 'type' for child in spec.children) else {})})
                 if clause.type == 'namespace_export':
                     alias = clause.named_child(0)
                     if alias:
                         specifiers.append({'name': '*', 'alias': alias.text.decode('utf-8')})
-            result = {'path': path, 'line': node.start_point.row + 1, 'module': module, 'specifiers': specifiers,
+            result = {'path': path, 'line': node.start_point.row + 1, 'column': node.start_point.column + 1,
+                      'module': module, 'specifiers': specifiers,
                       'resolution': ('escaped_specifier_unresolved' if module and '\\' in module else
                                      'unresolved_relative' if module and (module in ('.', '..') or module.startswith(('./', '../'))) else
                                      'external_or_alias' if module else 'local_export')}
@@ -225,7 +234,8 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
                 literal = (source[first.start_byte + 1:first.end_byte - 1].decode('utf-8')
                            if first and first.type == 'string' else None)
                 imports.append({'path': path, 'line': node.start_point.row + 1,
-                                'module': literal, 'dynamic': True,
+                                'column': node.start_point.column + 1, 'module': literal, 'dynamic': True,
+                                'commonjs': commonjs, 'static_commonjs': commonjs and literal is not None,
                                 'resolution': 'commonjs_unresolved' if commonjs else 'dynamic_unresolved'})
         if len(imports) + len(exports) > max_imports:
             raise ParserLimitExceeded('AST import/export limit exceeded')
@@ -236,9 +246,12 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
     for symbol in symbols:
         if symbol['parent'] is None and symbol['name'] in local_exports:
             symbol['exported'] = True
-    return {'path': path, 'parse_status': 'error' if has_error else 'ok',
+    relationships = ({} if has_error else analyze_javascript_relationships(
+        tree.root_node, path, symbols, imports, exports, safe_identifier))
+    return {'path': path, 'parse_status': 'error' if has_error else 'ok', 'lexical': relationships,
             'symbols': symbols, 'imports': imports, 'exports': exports, 'diagnostics': diagnostics,
-            'source_sha256': sha256(source).hexdigest(), 'flow_truncated': flow_truncated}
+            'source_sha256': sha256(source).hexdigest(), 'source_line_count': text.count('\n') + 1,
+            'flow_truncated': flow_truncated}
 
 
 @dataclass(frozen=True)
@@ -320,7 +333,8 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
         catalog = {**catalog, 'files': [*catalog['files'], *missing]}
     files, metadata = [], []
     manifest_roots = {name: set() for name in METADATA_NAMES}
-    output_bytes = 0
+    output_bytes = lexical_bytes = 0
+    incomplete_graph = False
 
     def parse(path):
         check()
@@ -342,13 +356,36 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
         metadata.append(record)
     observed_source = {path for path in observed if PurePosixPath(path).suffix.lower() in (*SOURCE_EXTENSIONS, *UNSUPPORTED_SOURCE)}
     metadata = [resolve_metadata(record, observed_source, manifest_roots) for record in metadata]
+    configs = {PurePosixPath(row['path']).parent.as_posix(): {'path': row['path'], 'parse_status': 'unavailable'}
+               for row in catalog['files'] if PurePosixPath(row['path']).name == 'tsconfig.json'}
+    configs.update((PurePosixPath(row['path']).parent.as_posix(), row)
+                   for row in metadata if PurePosixPath(row['path']).name == 'tsconfig.json')
+
+    def finish(reason=None):
+        parsed = {file['path'] for file in files if file['parse_status'] == 'ok'}
+        for file in files:
+            for edge in (*file.get('imports', ()), *file.get('exports', ())):
+                if edge['resolution'] == 'resolved' and edge['resolved_path'] not in parsed:
+                    edge['resolution'] = 'target_unparsed'
+                    edge.pop('resolved_path')
+        graph = build_relationships(files, check, deadline=deadline)
+        if incomplete_graph:
+            graph['status'] = 'partial'
+        return analysis_report(files=files, inventory=catalog, reason=reason, partial=reason is not None,
+                               metadata=metadata, relationships=graph)
 
     for path in sorted(eligible):
         record = parse(path)
         if record['parse_status'] == 'analysis_timeout':
-            return analysis_report(files=files, inventory=catalog, reason='analysis_timeout', partial=True, metadata=metadata)
+            return finish('analysis_timeout')
         for item in record.get('imports', []) + record.get('exports', []):
             module = item.get('module')
+            specs = item.get('specifiers', ())
+            if specs and all(spec.get('type_only') is True for spec in specs):
+                item['type_only'] = True
+            if item['resolution'] == 'external_or_alias' and (alias := configured_alias(
+                    path, module, configs, eligible, MODULE_EXTENSIONS)):
+                item.update(alias)
             if not module or item.get('resolution') != 'unresolved_relative':
                 continue
             if path.lower().endswith('.py'):
@@ -359,21 +396,22 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
             if resolved == '..' or resolved.startswith('../') or resolved.startswith('/'):
                 item['resolution'] = 'outside_workspace'
                 continue
-            candidates = [resolved] if PurePosixPath(resolved).suffix.lower() in MODULE_EXTENSIONS else []
-            # TypeScript source commonly names the emitted JS path in ESM imports.
-            if path.endswith(('.ts', '.tsx')) and resolved.endswith('.js'):
-                candidates += [resolved[:-3] + ext for ext in ('.ts', '.tsx')]
-            candidates += [resolved + ext for ext in MODULE_EXTENSIONS]
-            candidates += [posixpath.join(resolved, 'index' + ext).removeprefix('./') for ext in MODULE_EXTENSIONS]
-            match = next((candidate for candidate in candidates if candidate in eligible), None)
-            item['resolution'] = 'resolved' if match else 'unresolved_relative'
-            if match:
-                item['resolved_path'] = match
+            matches = list(dict.fromkeys(module_candidates(path, resolved, eligible, MODULE_EXTENSIONS)))
+            item['resolution'] = 'resolved' if len(matches) == 1 else 'ambiguous' if matches else 'unresolved_relative'
+            if len(matches) == 1:
+                item['resolved_path'] = matches[0]
+        lexical = record.pop('lexical', None)
         output_bytes += report_bytes(record)
         if output_bytes > MAX_REPORT_BYTES:
-            return analysis_report(files=files, inventory=catalog, reason='analysis_output_limit', partial=True, metadata=metadata)
+            return finish('analysis_output_limit')
+        if lexical is not None:
+            lexical_bytes += report_bytes(lexical)
+            if lexical_bytes <= MAX_LEXICAL_BYTES:
+                record['lexical'] = lexical
+            else:
+                incomplete_graph = True
         files.append(record)
-    return analysis_report(files=files, inventory=catalog, metadata=metadata)
+    return finish()
 
 
 def _serve_parser():

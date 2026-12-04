@@ -5,6 +5,8 @@ from pathlib import PurePosixPath
 import re
 
 from .project_intelligence import project_report
+from .lexical_relationships import CALLABLE_KINDS, symbol_identity
+from .repository_graph import MAX_GRAPH_BYTES, MAX_MODULE_EDGES, MAX_CALL_EDGES, MAX_EXPORT_EDGES, reverse_index
 
 from .github import SECRET_PATTERN
 
@@ -28,7 +30,10 @@ REPORT_REASONS = {'invalid_limits', 'ValueError', 'OSError', 'TimeoutError', 'Wo
                   'ANALYSIS_EMPTY', 'LEGACY_ANALYSIS'} | TRUNCATION
 SYMBOL_KINDS = {'function', 'class', 'method', 'interface', 'type_alias', 'enum', 'variable', 'arrow_function'}
 RESOLUTIONS = {'resolved', 'unresolved_relative', 'escaped_specifier_unresolved', 'outside_workspace',
-               'external_or_alias', 'local_export', 'dynamic_unresolved', 'commonjs_unresolved'}
+               'external_or_alias', 'local_export', 'dynamic_unresolved', 'commonjs_unresolved',
+               'ambiguous', 'shadowed', 'alias_unresolved', 'target_unparsed'}
+GRAPH_RESOLUTIONS = (RESOLUTIONS - {'local_export'}) | {'unresolved_binding', 'unresolved_export', 'type_only',
+                                                       'circular_unresolved', 'resolution_limit'}
 
 
 def safe_identifier(value):
@@ -76,6 +81,12 @@ def _flow(item):
     return None
 
 
+def _specifiers(items):
+    return [{'name': '*' if spec.get('name') == '*' else safe_identifier(spec.get('name')),
+             'alias': safe_identifier(spec.get('alias')),
+             **({'type_only': True} if spec.get('type_only') is True else {})} for spec in items]
+
+
 def _file(item):
     path = safe_path(item.get('path'))
     if path is None:
@@ -95,6 +106,11 @@ def _file(item):
                'exported': symbol.get('exported') is True, 'signature': _words(symbol.get('signature'))}
         for field in ('start_line', 'start_column', 'end_line', 'end_column'):
             row[field] = _number(symbol.get(field)) or 1
+        if (scope_id := _digest(symbol.get('scope_id'), 64)) is not None:
+            computed = symbol_identity(path, scope_id, row['type'], row['start_line'], row['start_column'])
+            if symbol.get('symbol_id') != computed:
+                raise ValueError('Symbol identity did not match the source location')
+            row.update(scope_id=scope_id, symbol_id=computed)
         flow = [fact for raw in symbol.get('flow', ()) if (fact := _flow(raw)) is not None]
         if flow:
             row['flow'] = flow
@@ -108,14 +124,14 @@ def _file(item):
             target = safe_path(item_edge.get('resolved_path'))
             edge = {'path': path, 'line': _number(item_edge.get('line')) or 1,
                     'resolution': resolution, 'module': target if resolution == 'resolved' else None,
-                    'specifiers': [{'name': '*' if spec.get('name') == '*' else safe_identifier(spec.get('name')),
-                                    'alias': safe_identifier(spec.get('alias'))}
-                                   for spec in item_edge.get('specifiers', ())]}
+                    'specifiers': _specifiers(item_edge.get('specifiers', ()))}
+            if column := _number(item_edge.get('column')):
+                edge['column'] = column
             if resolution == 'resolved':
                 if not target:
                     continue
                 edge['resolved_path'] = target
-            for flag in ('dynamic', 'type_only'):
+            for flag in ('dynamic', 'type_only', 'commonjs'):
                 if item_edge.get(flag) is True:
                     edge[flag] = True
             if item_edge.get('kind') in {'default', 'star', 'named', 'declaration'}:
@@ -123,6 +139,7 @@ def _file(item):
             edges.append(edge)
         result[field] = edges
     return {**result, 'symbols': symbols,
+            **({'source_line_count': size} if (size := _number(item.get('source_line_count'))) else {}),
             'diagnostics': [{'kind': note['kind'], 'line': _number(note.get('line')) or 1,
                              'column': _number(note.get('column')) or 1}
                             for note in item.get('diagnostics', ()) if note.get('kind') in {'missing', 'syntax_error'}],
@@ -132,6 +149,103 @@ def _file(item):
 
 def report_bytes(report):
     return len(json.dumps(report, ensure_ascii=True, separators=(',', ':')))
+
+
+def _graph_report(raw, files, project, incomplete):
+    module_paths = {path for path, file in files.items() if file['parse_status'] == 'ok'}
+    symbols = {row['symbol_id']: row for file in files.values() if file['parse_status'] == 'ok'
+               for row in file['symbols'] if 'symbol_id' in row}
+    metadata = {row['path']: row['source_sha256'] for row in (project or {}).get('metadata', ())
+                if row['status'] == 'parsed'}
+    references = {(path, item['line'], item.get('column', 1), item.get('resolved_path'))
+                  for path, file in files.items() if path in module_paths
+                  for item in file['imports'] + file['exports'] if item['resolution'] == 'resolved'}
+    graph = {'status': 'unavailable' if not module_paths else
+             'partial' if incomplete or raw.get('status') != 'complete' else 'complete',
+             'module_edges': [], 'export_edges': [], 'call_edges': []}
+    if raw.get('reason') == 'graph_output_limit':
+        graph.update(status='partial', reason='graph_output_limit')
+
+    def evidence(path, value):
+        line, column = _number(value.get('line')), _number(value.get('column'))
+        checksum = _digest(value.get('source_sha256'), 64)
+        if (path not in module_paths or value.get('path') != path or not line or not column or not checksum
+                or checksum != files[path]['source_sha256'] or line > files[path].get('source_line_count', 0)):
+            raise ValueError('Relationship evidence did not match parsed source')
+        return {'path': path, 'line': line, 'column': column, 'source_sha256': checksum}
+
+    def callable_symbol(value):
+        if value not in symbols or symbols[value]['type'] not in CALLABLE_KINDS:
+            raise ValueError('Relationship references an unknown callable')
+        return symbols[value]
+
+    for field, cap in (('module_edges', MAX_MODULE_EDGES), ('export_edges', MAX_EXPORT_EDGES), ('call_edges', MAX_CALL_EDGES)):
+        incoming = raw.get(field, ())
+        if len(incoming) > cap:
+            raise ValueError('Relationship limit exceeded')
+        for item in incoming:
+            path, resolution = item.get('from'), item.get('resolution')
+            if resolution not in GRAPH_RESOLUTIONS:
+                raise ValueError('Invalid relationship resolution')
+            proof = evidence(path, item['evidence'])
+            row = {'from': path, 'resolution': resolution, 'evidence': proof}
+            if field == 'module_edges':
+                if item.get('kind') not in {'import', 'reexport', 'require', 'dynamic_import'}:
+                    raise ValueError('Invalid module relationship kind')
+                row['kind'] = item['kind']
+                if resolution == 'resolved':
+                    if (item.get('to') not in module_paths
+                            or (path, proof['line'], proof['column'], item['to']) not in references):
+                        raise ValueError('Module relationship references unparsed source')
+                    row['to'] = item['to']
+                if item.get('type_only') is True:
+                    row['type_only'] = True
+                specs = _specifiers(item.get('specifiers', ()))
+                if specs:
+                    row['specifiers'] = specs
+                if config := item.get('config_evidence'):
+                    config_path = config.get('path')
+                    if (config_path not in metadata or not metadata[config_path]
+                            or config.get('source_sha256') != metadata[config_path]
+                            or PurePosixPath(config_path).name != 'tsconfig.json'
+                            or config.get('field') != 'compilerOptions.paths'
+                            or PurePosixPath(config_path).parent not in PurePosixPath(path).parents):
+                        raise ValueError('Alias evidence did not match verified project metadata')
+                    row['config_evidence'] = {key: config[key] for key in ('path', 'field', 'source_sha256')}
+            elif field == 'export_edges':
+                name = item.get('name')
+                if name not in {'*', '**'} and not safe_identifier(name):
+                    raise ValueError('Invalid export identity')
+                row['name'] = name
+                if resolution == 'resolved':
+                    if symbol := item.get('symbol_id'):
+                        if symbol not in symbols:
+                            raise ValueError('Export references an unknown symbol')
+                        row['symbol_id'] = symbol
+                    elif item.get('to') in module_paths:
+                        row['to'] = item['to']
+                    else:
+                        raise ValueError('Resolved export has no source target')
+            else:
+                caller = item.get('caller_id')
+                if caller is not None:
+                    owner = callable_symbol(caller)
+                    point = proof['line'], proof['column']
+                    if (owner['path'] != path or not (owner['start_line'], owner['start_column']) <= point
+                            <= (owner['end_line'], owner['end_column'])):
+                        raise ValueError('Call site is outside its declared caller')
+                row['caller_id'] = caller
+                if resolution == 'resolved':
+                    callable_symbol(item.get('callee_id'))
+                    row['callee_id'] = item['callee_id']
+            graph[field].append(row)
+    graph['reverse'] = reverse_index(graph)
+    return graph
+
+
+def _graph_summary():
+    return {'status': 'partial', 'reason': 'graph_output_limit', 'module_edges': [], 'call_edges': [],
+            'export_edges': [], 'reverse': {'dependents': {}, 'callers': {}}}
 
 
 def _file_coverage(row, file, pending):
@@ -156,7 +270,7 @@ def _file_coverage(row, file, pending):
 
 
 def analysis_report(*, files=(), inventory=None, reason=None, failed=False, partial=False, scope=None,
-                    omitted=0, summary_counts=None, metadata=None):
+                    omitted=0, summary_counts=None, metadata=None, relationships=None):
     """Construct a report from structured facts. Do not retain raw source or arbitrary fields."""
     inventory = inventory or {}
     source = [item for raw in files if (item := _file(raw)) is not None]
@@ -223,6 +337,11 @@ def analysis_report(*, files=(), inventory=None, reason=None, failed=False, part
         report['project_intelligence'] = project_report(metadata, entries, incomplete=incomplete or failed,
                                                        safe_path=safe_path, digest=_digest, truncation=TRUNCATION,
                                                        summary=reason == 'analysis_output_limit' and not entries)
+    if relationships is not None:
+        graph = _graph_report(relationships, by_path, report.get('project_intelligence'), incomplete or failed)
+        report['relationship_graph'] = graph
+        if report_bytes(graph) > MAX_GRAPH_BYTES or report_bytes(report) > MAX_REPORT_BYTES:
+            report['relationship_graph'] = _graph_summary()
     if report_bytes(report) > MAX_REPORT_BYTES:
         counts['truncated'] += counts['parsed']
         counts['parsed'] = 0
@@ -232,6 +351,8 @@ def analysis_report(*, files=(), inventory=None, reason=None, failed=False, part
         if metadata is not None:
             report['project_intelligence'] = project_report((), (), incomplete=True, safe_path=safe_path,
                                                            digest=_digest, truncation=TRUNCATION, summary=True)
+        if relationships is not None:
+            report['relationship_graph'] = _graph_summary()
     return report
 
 
@@ -243,7 +364,8 @@ def normalize_report(result, scope):
     return analysis_report(files=result['files'], inventory=result['inventory'], reason=result.get('reason'),
                            failed=coverage['status'] == 'failed', partial=result['status'] == 'partial',
                            scope=scope, omitted=coverage['omitted_detail_entries'],
-                           summary_counts=coverage['counts'], metadata=metadata)
+                           summary_counts=coverage['counts'], metadata=metadata,
+                           relationships=result.get('relationship_graph'))
 
 
 def legacy_report(result):
@@ -261,7 +383,10 @@ def legacy_report(result):
     return projected
 
 
-def navigation_facts(candidates):
+def navigation_facts(candidates, report=None):
+    sources = {row['symbol_id']: row for file in (report or {}).get('files', ())
+               if file['parse_status'] == 'ok' for row in file['symbols'] if 'symbol_id' in row}
+    graph = (report or {}).get('relationship_graph')
     result = []
     for candidate in candidates[:12]:
         name = safe_identifier(candidate.get('symbol'))
@@ -276,6 +401,12 @@ def navigation_facts(candidates):
         for field in ('line', 'end_line'):
             if (value := _number(candidate.get(field))) is not None:
                 entry[field] = value
+        symbol_id = candidate.get('symbol_id')
+        if (symbol := sources.get(symbol_id)) and (
+                symbol['path'], symbol['start_line'], symbol['name']) == (path, entry.get('line'), name):
+            entry['symbol_id'] = symbol_id
+            if graph:
+                entry['callers'] = list(graph['reverse']['callers'].get(symbol_id, ())[:8])
         if 'exported' in candidate:
             entry['exported'] = candidate['exported'] is True
         if 'matched_terms' in candidate:
