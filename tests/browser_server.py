@@ -114,6 +114,9 @@ if __name__ == "__main__":
         os.environ["PATCHPILOT_LOCAL_FIXTURE"] = "1"
         os.environ["PATCHPILOT_SANDBOX_IMAGE"] = f"python@{IMAGE}"
         app = create_app(BrowserGitHub(), PreviewPolicy(), store)
-        seed(app, store)
-        seed_repository_intelligence(store)
-        uvicorn.run(app, host="127.0.0.1", port=8009, proxy_headers=False)
+        try:
+            seed(app, store)
+            seed_repository_intelligence(store)
+            uvicorn.run(app, host="127.0.0.1", port=8009, proxy_headers=False)
+        finally:
+            engine.dispose()

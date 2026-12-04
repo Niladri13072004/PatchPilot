@@ -30,14 +30,15 @@ jobs:
         working-directory: studio
         run: |
           node --version
-          npm ci
-          npx --no-install playwright install --with-deps chromium
+          npm ci --include=dev
+          node node_modules/@playwright/test/cli.js --version
+          node node_modules/@playwright/test/cli.js install --with-deps chromium
       - name: Type-check and lint Studio
         working-directory: studio
         run: npm run typecheck && npm run lint
       - name: Test Studio against its SQLite-backed analysis API
         working-directory: studio
-        run: npm run test:browser -- --reporter=line
+        run: node node_modules/@playwright/test/cli.js test --reporter=line
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         if: always()
         with:
