@@ -21,7 +21,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.pool import StaticPool
 
-from patchpilot.api import create_app
+from patchpilot.access import COOKIE_NAME
+from patchpilot.api import PreviewPolicy, create_app
 from patchpilot.fixture import expected_git_diff, load_fixture, sha256
 from patchpilot.fixture_git import BASE_COMMIT
 from patchpilot.github import PublicRepository
@@ -90,16 +91,16 @@ class WorkerLifecycleTests(unittest.TestCase):
             conn.exec_driver_sql(f"DROP SCHEMA {schema} CASCADE")
         self.engine.dispose()
 
-    def queue(self, *, base=BASE_COMMIT, title="Partial cartons"):
+    def queue(self, *, base=BASE_COMMIT, title="Partial cartons", principal="local-operator"):
         preview_id = uuid4()
         self.store.save_preflight({
-            "id": preview_id, "principal_id": "local-operator", "github_repository_id": 1,
+            "id": preview_id, "principal_id": principal, "github_repository_id": 1,
             "repository": "test/cartons", "issue_number": 2, "issue_url": "https://github.com/test/cartons/issues/2",
             "issue_title": title, "target_ref": "main", "base_commit_sha": base,
             "mode": "LOCAL_SELF_HOSTED", "policy_sha256": "2" * 64, "provider_disclosure_sha256": "3" * 64,
         })
         return self.store.enqueue(
-            "local-operator", self.store.preview("local-operator", preview_id), str(preview_id), "4" * 64,
+            principal, self.store.preview(principal, preview_id), str(preview_id), "4" * 64,
             {"sandbox_image_digest": IMAGE}, {},
         )["session_id"]
 
@@ -524,8 +525,7 @@ with workspace_lock(manager.root, session, attempt):
         self.assertEqual(self.client.get(f"{base}/diff").status_code, 410)
         self.assertTrue(self.client.get(base).json()["diff_expired"])
 
-    def test_report_and_artifact_reads_require_exact_target_and_session(self):
-        session_id = self.queue()
+    def complete_fixture_evidence(self):
         lease, _ = self.store.claim(self.worker)
         source, _, _ = load_fixture()
         patched = source.replace("count // capacity", "(count + capacity - 1) // capacity")
@@ -535,6 +535,11 @@ with workspace_lock(manager.root, session, attempt):
             report, diff = evaluate_repair(TestSandbox(), job_id=lease.job_id.hex, lease_generation=lease.generation,
                                            on_attempt=lambda attempt, diff: self.store.record_attempt(lease, attempt, diff))
         self.store.finish(lease, report, diff)
+        return lease, report, diff
+
+    def test_report_and_artifact_reads_require_exact_target_and_session(self):
+        session_id = self.queue()
+        lease, report, diff = self.complete_fixture_evidence()
         other_session = self.queue()
 
         base = f"/api/v1/repairs/{session_id}"
@@ -549,7 +554,9 @@ with workspace_lock(manager.root, session, attempt):
         artifact_id = report["attempt"]["id"]
         wrong_issue = repair_target(1, "test/cartons", 3, "https://github.com/test/cartons/issues/3", "main", BASE_COMMIT)
         wrong_revision = repair_target(1, "test/cartons", 2, target["issue_url"], "other", "c" * 40)
-        for wrong in (wrong_issue, wrong_revision):
+        wrong_repository = repair_target(42, "another/cartons", 2, "https://github.com/another/cartons/issues/2",
+                                         "main", BASE_COMMIT)
+        for wrong in (wrong_issue, wrong_revision, wrong_repository):
             for suffix in ("", "/tests", "/events", "/diff", f"/artifacts/{artifact_id}"):
                 with self.subTest(target=wrong["target_id"], endpoint=suffix):
                     response = self.client.get(f"{base}{suffix}", params={"target_id": wrong["target_id"]})
@@ -567,6 +574,37 @@ with workspace_lock(manager.root, session, attempt):
                                .values(report={**report, "attempt": foreign_attempt}))
         self.assertEqual(self.client.get(base).json()["error"]["code"], "EVIDENCE_SCOPE_MISMATCH")
         self.assertEqual(self.client.get(f"{base}/diff").status_code, 409)
+
+    def test_hosted_visitors_cannot_read_or_cancel_each_others_evidence(self):
+        judge_code = "test visitor sign-in code"
+        with patch.dict(os.environ, {"PATCHPILOT_JUDGE_CODE":judge_code,
+                                     "PATCHPILOT_VISITOR_SIGNING_KEY":"test-signing-key-used-only-in-tests"}):
+            app = create_app(store=self.store, policy=PreviewPolicy(mode="HOSTED_ALLOWLIST"))
+        options = {"base_url":"https://localhost", "client":("127.0.0.1", 55000)}
+        with TestClient(app, **options) as owner, TestClient(app, **options) as stranger:
+            for visitor in (owner, stranger):
+                visitor.post("/api/v1/judge-access", json={"code":judge_code}).raise_for_status()
+            owner_id = owner.cookies[COOKIE_NAME].split(".", 1)[0]
+            stranger_id = stranger.cookies[COOKIE_NAME].split(".", 1)[0]
+            self.assertNotEqual(owner_id, stranger_id)
+            session_id = self.queue(principal=owner_id)
+            _, report, diff = self.complete_fixture_evidence()
+            other_session = self.queue(principal=stranger_id)
+            base = f"/api/v1/repairs/{session_id}"
+            target_id = owner.get(base).json()["target"]["target_id"]
+            artifact = f"/artifacts/{report['attempt']['id']}"
+            self.assertEqual(owner.get(base + artifact, params={"target_id":target_id}).content, diff)
+            self.assertEqual(owner.get(base + "/tests", params={"target_id":target_id}).status_code, 200)
+            self.assertEqual(owner.get(base + "/events", params={"target_id":target_id}).status_code, 200)
+            for suffix in ("", "/tests", "/events", "/diff", artifact, "/analysis", "/reproduction", "/proposals"):
+                with self.subTest(endpoint=suffix):
+                    response = stranger.get(base + suffix, params={"target_id":target_id})
+                    self.assertEqual(response.status_code, 404)
+                    self.assertNotIn(diff, response.content)
+            self.assertEqual(stranger.post(base + "/cancel", params={"target_id":target_id}).status_code, 404)
+            self.assertEqual(stranger.get(f"/api/v1/repairs/{other_session}{artifact}").status_code, 404)
+            sessions = stranger.get("/api/v1/repairs").json()["sessions"]
+            self.assertEqual([row["session_id"] for row in sessions], [str(other_session)])
 
     def test_expired_session_is_unavailable_and_purged(self):
         session = self.queue()

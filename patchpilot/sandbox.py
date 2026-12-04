@@ -16,6 +16,7 @@ from uuid import uuid4
 from .fixture import TARGET, expected_git_diff, sha256
 from .fixture_git import FixtureRevision
 from .fixture_harness import APPLY_COMMANDS, CHECKOUT_COMMANDS, HARNESS
+from .github import SECRET_PATTERN
 
 
 CHECK_TIMEOUT = 45
@@ -41,6 +42,11 @@ class CleanedSandboxError(SandboxError):
         super().__init__(str(error))
         self.run_id = run_id
         self.duration_ms = duration_ms
+
+
+def bounded_log(value: str, limit: int) -> str:
+    """Redact recognized credentials before keeping a bounded UTF-8 excerpt."""
+    return SECRET_PATTERN.sub("[redacted]", value).encode("utf-8")[:limit].decode("utf-8", "ignore")
 
 
 def _bounded_attach(command, script, env, timeout):
@@ -263,7 +269,7 @@ class DockerSandbox:
             return CheckResult(
                 check["id"], status, None, "", self.image_digest, self.image_id,
                 run.returncode, duration_ms, execution_binding, run_id, "", None,
-                run.stdout[:512], run.stderr[:512],
+                bounded_log(run.stdout, 512), bounded_log(run.stderr, 512),
             )
 
         if run.returncode == 40:

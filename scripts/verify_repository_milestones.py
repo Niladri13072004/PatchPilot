@@ -11,7 +11,7 @@ from pathlib import Path
 
 from patchpilot.fixture import canonical_json, sha256
 from patchpilot.fixture_harness import APPLY_COMMANDS, APPLY_PATCH, CHECKOUT_COMMANDS, PATCH_WORKSPACE
-from patchpilot.sandbox import CHECK_TIMEOUT, ISOLATION_FLAGS, PYTHON_CHECK, DockerSandbox, SandboxError
+from patchpilot.sandbox import CHECK_TIMEOUT, ISOLATION_FLAGS, PYTHON_CHECK, DockerSandbox, SandboxError, bounded_log
 from patchpilot.test_selection import select_tests
 
 
@@ -115,7 +115,8 @@ def replay(sandbox, bundle, candidate):
             report["runs"].append({"stage":stage, "binding_sha256":binding, "status":"INFRASTRUCTURE_FAILURE"})
             return None
         record = {"stage":stage, "run_id":run_id, "duration_ms":elapsed, "exit_code":result.returncode,
-                  "binding_sha256":binding, "stdout":result.stdout[:4096], "stderr":result.stderr[:2048]}
+                  "binding_sha256":binding, "stdout":bounded_log(result.stdout, 4096),
+                  "stderr":bounded_log(result.stderr, 2048)}
         report["runs"].append(record)
         if result.returncode == 40 and patched:
             record["status"] = "PATCH_REJECTED"
@@ -152,9 +153,14 @@ def replay(sandbox, bundle, candidate):
         if outcome is None:
             failure = record["status"]
             return {**report, "verdict":"FAILED" if failure == "PATCH_REJECTED" else "INCONCLUSIVE", "reason":failure}
-        record["result"] = outcome
+        if (set(outcome) != {"commit", "applied_diff_sha256", "test_exit_code", "stdout", "stderr"}
+                or type(outcome["test_exit_code"]) is not int
+                or not isinstance(outcome["stdout"], str) or not isinstance(outcome["stderr"], str)):
+            return {**report, "verdict":"INCONCLUSIVE", "reason":"INVALID_TEST_RESULT"}
         if outcome["applied_diff_sha256"] != (normalized if patched else None):
             return {**report, "verdict":"INCONCLUSIVE", "reason":"DIFF_PROVENANCE_MISMATCH"}
+        record["result"] = {**outcome, "stdout":bounded_log(outcome["stdout"], 2048),
+                            "stderr":bounded_log(outcome["stderr"], 2048)}
         code = outcome["test_exit_code"]
         if case == REPRODUCER:
             if code != 0 or outcome["stderr"] or outcome["stdout"].strip() not in {"True", "False"}:

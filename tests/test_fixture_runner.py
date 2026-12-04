@@ -234,6 +234,20 @@ class FixtureRunnerTests(unittest.TestCase):
         self.assertRegex(rejected.exception.run_id, r"^[0-9a-f]{32}$")
         self.assertEqual(docker.call_args.args, ("rm", "--force", docker.call_args_list[3].args[-1]))
 
+    def test_invalid_observation_redacts_credentials_before_truncating_logs(self):
+        revision = load_revision()
+        token = "ghp_" + ("syntheticCanary" * 3)
+        output = CompletedProcess([], 2, token, "é" * 251 + token)
+        sandbox = object.__new__(DockerSandbox)
+        sandbox.image_digest = self.attempt.image_digest
+        sandbox.image_id = self.attempt.image_id
+        with patch.object(sandbox, "_run_isolated", return_value=(output, "a" * 32, 5)):
+            result = sandbox.check(revision, self.profile["reproducer"], execution_binding="b" * 64)
+        self.assertEqual(result.status, "INCONCLUSIVE")
+        self.assertEqual(result.stdout, "[redacted]")
+        self.assertEqual(result.stderr, "é" * 251 + "[redacted]")
+        self.assertEqual(len(result.stderr.encode("utf-8")), 512)
+
     def test_attached_process_output_and_input_are_bounded_without_losing_valid_output(self):
         script = "x" * (128 * 1024)
         command = [sys.executable, "-B", "-c",
