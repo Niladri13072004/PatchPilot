@@ -1,13 +1,16 @@
 from base64 import b64encode
 from difflib import unified_diff
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from patchpilot.fixture import sha256
 from patchpilot.fixture_git import load_revision
 from patchpilot.fixture_harness import APPLY_COMMANDS, APPLY_PATCH, CHECKOUT_COMMANDS, PATCH_WORKSPACE
-from patchpilot.sandbox import DockerSandbox
+from patchpilot.sandbox import MAX_ATTACHED_OUTPUT, CleanedSandboxError, DockerSandbox
 from patchpilot.test_selection import select_tests
 
 
@@ -30,6 +33,46 @@ class TestSelectionTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("PATCHPILOT_TEST_REAL_RUNTIME") == "1", "requires the isolated Linux engine")
 class PhysicalPatchExecutionTests(unittest.TestCase):
+    def test_runtime_denies_host_file_credentials_and_network_and_enforces_limits(self):
+        scope = f"{uuid4().hex}-1"
+        sandbox = DockerSandbox(os.environ["PATCHPILOT_SANDBOX_IMAGE"], scope=scope)
+        self.addCleanup(sandbox.reconcile, scope)
+        with TemporaryDirectory() as scratch:
+            marker = Path(scratch) / "controller-only.txt"
+            marker.write_text("synthetic host canary", encoding="utf-8")
+            script = f"marker = {str(marker)!r}\n" + """
+import os, socket
+from pathlib import Path
+
+assert os.geteuid() == 65534
+assert not Path(marker).exists()
+assert not Path('/var/run/docker.sock').exists()
+assert 'PATCHPILOT_SECURITY_CANARY' not in os.environ
+assert {name for _, name in socket.if_nameindex()} == {'lo'}
+assert os.statvfs('/').f_flag & os.ST_RDONLY
+assert any(line.split()[1:] == ['0' * 16] for line in
+           Path('/proc/self/status').read_text().splitlines() if line.startswith('CapEff:'))
+assert any(line.split()[1:] == ['1'] for line in
+           Path('/proc/self/status').read_text().splitlines() if line.startswith('NoNewPrivs:'))
+limits = Path('/sys/fs/cgroup')
+assert int((limits / 'memory.max').read_text()) == 128 * 1024 * 1024
+assert int((limits / 'memory.swap.max').read_text()) == 0
+assert int((limits / 'pids.max').read_text()) == 32
+quota, period = map(int, (limits / 'cpu.max').read_text().split())
+assert quota * 2 == period
+tmpfs = os.statvfs('/work')
+assert tmpfs.f_blocks * tmpfs.f_frsize == 4 * 1024 * 1024
+print('container security controls confirmed')
+"""
+            with patch.dict(os.environ, {"PATCHPILOT_SECURITY_CANARY":"synthetic environment canary"}):
+                result, _, _ = sandbox._run_isolated(script)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "container security controls confirmed")
+            self.assertEqual(marker.read_text(encoding="utf-8"), "synthetic host canary")
+        with self.assertRaisesRegex(CleanedSandboxError, "output exceeded"):
+            sandbox._run_isolated(f"import sys; sys.stdout.buffer.write(b'x' * {MAX_ATTACHED_OUTPUT + 1})")
+        self.assertEqual(sandbox._names("--filter", f"label=studio.patchpilot.scope={scope}"), [])
+
     def test_wrong_revision_conflict_and_off_scope_patch_leave_no_workspaces(self):
         revision = load_revision()
         source = revision.source

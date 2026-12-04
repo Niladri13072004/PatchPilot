@@ -2,8 +2,10 @@ import difflib
 from dataclasses import replace
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from subprocess import CompletedProcess, run
+import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 import unittest
@@ -13,7 +15,9 @@ from patchpilot.fixture import PatchRejected, expected_git_diff, load_fixture, s
 from patchpilot.fixture_git import BASE_COMMIT, load_revision
 from patchpilot.openrouter import ProviderError, propose
 from patchpilot.repair import Attempt, Evidence, check_binding, proof_hash, repair, verdict
-from patchpilot.sandbox import CheckResult, CleanedSandboxError, DockerSandbox, SandboxError
+from patchpilot.sandbox import (
+    MAX_ATTACHED_OUTPUT, CheckResult, CleanedSandboxError, DockerSandbox, SandboxError, _bounded_attach,
+)
 
 
 class FixtureRunnerTests(unittest.TestCase):
@@ -229,6 +233,19 @@ class FixtureRunnerTests(unittest.TestCase):
 
         self.assertRegex(rejected.exception.run_id, r"^[0-9a-f]{32}$")
         self.assertEqual(docker.call_args.args, ("rm", "--force", docker.call_args_list[3].args[-1]))
+
+    def test_attached_process_output_and_input_are_bounded_without_losing_valid_output(self):
+        script = "x" * (128 * 1024)
+        command = [sys.executable, "-B", "-c",
+                   "import sys; print(len(sys.stdin.buffer.read())); print('ok', file=sys.stderr)"]
+        result = _bounded_attach(command, script, os.environ, 15)
+        self.assertEqual((result.returncode, result.stdout.splitlines(), result.stderr.splitlines()),
+                         (0, [str(len(script))], ["ok"]))
+        for stream in ("stdout", "stderr"):
+            command = [sys.executable, "-B", "-c",
+                       f"import sys; sys.{stream}.buffer.write(b'x' * {MAX_ATTACHED_OUTPUT + 1})"]
+            with self.subTest(stream=stream), self.assertRaisesRegex(SandboxError, "output exceeded"):
+                _bounded_attach(command, "", os.environ, 15)
 
     def test_git_bundle_pins_exact_fixture_commit(self):
         with TemporaryDirectory() as folder:

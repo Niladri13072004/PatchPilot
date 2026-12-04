@@ -9,7 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 import time
 from uuid import uuid4
 
@@ -20,6 +20,7 @@ from .fixture_harness import APPLY_COMMANDS, CHECKOUT_COMMANDS, HARNESS
 
 CHECK_TIMEOUT = 45
 DOCKER_TIMEOUT = 45
+MAX_ATTACHED_OUTPUT = 64 * 1024  # Per stream, before decoding or storing any evidence.
 PYTHON_CHECK = ("timeout", "-s", "KILL", str(CHECK_TIMEOUT), "python", "-I", "-B", "-")
 IMAGE_PATTERN = r"(?:[a-z0-9][a-z0-9./:_-]*@)?sha256:[0-9a-f]{64}"
 ISOLATION_FLAGS = (
@@ -40,6 +41,70 @@ class CleanedSandboxError(SandboxError):
         super().__init__(str(error))
         self.run_id = run_id
         self.duration_ms = duration_ms
+
+
+def _bounded_attach(command, script, env, timeout):
+    """Drain both attached streams with fixed byte budgets and a shared deadline."""
+    deadline = time.monotonic() + timeout
+    exceeded = Event()
+    io_error = Event()
+    stdout, stderr = bytearray(), bytearray()
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env, bufsize=0) as process:
+        def stop():
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+
+        def receive(stream, output):
+            try:
+                while len(output) <= MAX_ATTACHED_OUTPUT:
+                    chunk = stream.read(min(8192, MAX_ATTACHED_OUTPUT + 1 - len(output)))
+                    if not chunk:
+                        return
+                    output.extend(chunk)
+                exceeded.set()
+                stop()
+            except OSError:
+                io_error.set()
+                stop()
+
+        def send():
+            try:
+                with process.stdin:
+                    remaining = memoryview(script.encode("utf-8"))
+                    while remaining:
+                        sent = process.stdin.write(remaining)
+                        if not sent:
+                            raise OSError("Docker stdin stopped accepting input")
+                        remaining = remaining[sent:]
+            except BrokenPipeError:
+                pass  # Preserve the exit code when Docker rejects the start.
+            except OSError:
+                io_error.set()
+                stop()
+
+        threads = (Thread(target=receive, args=(process.stdout, stdout), daemon=True),
+                   Thread(target=receive, args=(process.stderr, stderr), daemon=True),
+                   Thread(target=send, daemon=True))
+        for thread in threads:
+            thread.start()
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+            for thread in threads:
+                thread.join(max(0, deadline - time.monotonic()))
+            if any(thread.is_alive() for thread in threads):
+                raise SandboxError("Docker operation exceeded its time limit")
+            if exceeded.is_set():
+                raise SandboxError("Docker attached output exceeded its byte limit")
+            if io_error.is_set():
+                raise SandboxError("Docker attached streams could not be read")
+        finally:
+            if process.poll() is None:
+                stop()
+    return subprocess.CompletedProcess(command, process.returncode,
+                                       stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace"))
 
 
 @dataclass(frozen=True)
@@ -109,6 +174,8 @@ class DockerSandbox:
         if self.ssh:
             command = [self.ssh, "-F", self.ssh_config, "patchpilot-worker", shlex.join(("sudo", "-n", "docker", *args))]
         try:
+            if text is not None:
+                return _bounded_attach(command, text, env, timeout)
             return subprocess.run(
                 command, input=text, capture_output=True, timeout=timeout,
                 encoding="utf-8", errors="replace", env=env,

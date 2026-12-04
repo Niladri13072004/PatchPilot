@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .fixture import MAX_DIFF_BYTES
+from .github import SECRET_PATTERN
 
 
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
@@ -72,6 +73,9 @@ def propose(issue_context: dict) -> dict:
 
 
 def _structured(context, *, model, schema, name, max_tokens, instructions):
+    encoded_context = json.dumps(context)
+    if SECRET_PATTERN.search(encoded_context):
+        raise ProviderError("The provider context contains a recognized credential pattern", "MODEL_CONTEXT_SECRET")
     key = setting("OPENROUTER_API_KEY")
     if not re.fullmatch(r"sk-or-[A-Za-z0-9_-]+", key):
         raise ProviderError("OPENROUTER_API_KEY is missing or invalid")
@@ -82,7 +86,7 @@ def _structured(context, *, model, schema, name, max_tokens, instructions):
         "model": model,
         "messages": [
             {"role": "system", "content": instructions},
-            {"role": "user", "content": json.dumps(context)},
+            {"role": "user", "content": encoded_context},
         ],
         "max_tokens": max_tokens,
         "provider": {"data_collection": "deny", "zdr": True, "require_parameters": True},

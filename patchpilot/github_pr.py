@@ -107,11 +107,12 @@ def repository(client, policy, *, write=False):
 def protection(client, policy, *, creating=False):
     protected = client.request(policy.api + "/branches/main/protection")
     reviews = protected.get("required_pull_request_reviews") or {}
+    required_approvals = reviews.get("required_approving_review_count")
     checks = protected.get("required_status_checks") or {}
     if (checks.get("strict") is not True or
             not any(check.get("context") == CHECK and check.get("app_id") == CHECK_APP_ID
                     for check in checks.get("checks", []))
-            or reviews.get("required_approving_review_count", 0) < 1
+            or type(required_approvals) is not int or required_approvals < 1
             or reviews.get("dismiss_stale_reviews") is not True
             or reviews.get("require_last_push_approval") is not True
             or any((reviews.get("bypass_pull_request_allowances") or {}).values())
@@ -124,6 +125,7 @@ def protection(client, policy, *, creating=False):
         if (head.get("lock_branch", {}).get("enabled") is not True
                 or head.get("enforce_admins", {}).get("enabled") is not True):
             raise PublicationError("Lock the verified candidate branch during PR creation")
+    return required_approvals
 
 
 def candidate(client, policy, head):
@@ -396,7 +398,7 @@ def reviews(client, policy, number):
 def merge_readiness(client, policy, number, run_id):
     """Check the exact published revision. Merging remains a manual GitHub action."""
     repository(client, policy, write=True)
-    protection(client, policy)
+    required_approvals = protection(client, policy)
     pr = managed_pr(client, policy, number)
     head = pr["head"]["sha"]
     if branch_sha(client, policy, HEAD) != head:
@@ -410,19 +412,24 @@ def merge_readiness(client, policy, number, run_id):
         if (reviewer.get("type") != "User" or reviewer.get("id") == pr["user"]["id"]
                 or review["state"] not in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}):
             continue
-        latest[reviewer["login"]] = review
+        latest[reviewer["id"]] = review
     approvals = []
     changes = []
-    for login, review in latest.items():
+    for reviewer_id, review in latest.items():
+        login = review["user"]["login"]
         permission = client.request(policy.api + "/collaborators/" + quote(login, safe="") + "/permission")
-        if permission.get("permission") not in {"write", "maintain", "admin"}:
+        if (permission.get("user", {}).get("id") != reviewer_id
+                or permission.get("permission") not in {"write", "maintain", "admin"}):
             continue
         if review["state"] == "APPROVED" and review["commit_id"] == head:
             approvals.append(login)
         elif review["state"] == "CHANGES_REQUESTED":
             changes.append(login)
-    if branch_sha(client, policy, HEAD) != head or branch_sha(client, policy, BASE) != policy.base_sha:
-        raise PublicationError("GitHub branches changed during the approval check")
-    ready = bool(approvals and not changes and pr.get("draft") is False and pr.get("mergeable_state") == "clean")
+    current = managed_pr(client, policy, number)
+    if (current["head"]["sha"] != head or current["body"] != pr["body"]
+            or branch_sha(client, policy, HEAD) != head or branch_sha(client, policy, BASE) != policy.base_sha):
+        raise PublicationError("GitHub PR evidence or branches changed during the approval check")
+    ready = (len(approvals) >= required_approvals and not changes and current.get("draft") is False
+             and current.get("mergeable_state") == "clean")
     return {"head_sha": head, "verified_run_id": run_id, "human_approvals": approvals,
             "requested_changes": changes, "ready_for_manual_merge": ready, "url": pr["html_url"]}

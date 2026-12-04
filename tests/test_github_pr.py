@@ -197,15 +197,37 @@ class GitHubPRTests(unittest.TestCase):
         author = {**approved, "user":{"id":10, "login":"author", "type":"User"}}
         changes = {"state":"CHANGES_REQUESTED", "commit_id":self.head,
                    "user":{"id":21, "login":"second", "type":"User"}}
-        cases = [([approved], ["write"], True), ([stale], ["write"], False),
-                 ([bot, author], [], False), ([approved], ["read"], False),
-                 ([approved, changes], ["write","admin"], False)]
-        for rows, permissions, expected in cases:
+        dismissed = {**approved, "state":"DISMISSED"}
+        cases = [([approved], [(20, "write")], 1, True),
+                 ([approved], [(20, "write")], 2, False),
+                 ([stale], [(20, "write")], 1, False),
+                 ([bot, author], [], 1, False),
+                 ([approved], [(20, "read")], 1, False),
+                 ([approved], [(25, "write")], 1, False),
+                 ([approved, changes], [(20, "write"), (21, "admin")], 1, False),
+                 ([approved, dismissed], [(20, "write")], 1, False)]
+        for rows, permissions, required, expected in cases:
             client = Mock(spec=GitHubPRClient)
-            client.request.side_effect = [pr, rows, *({"permission": permission} for permission in permissions)]
-            with patch("patchpilot.github_pr.repository"), patch("patchpilot.github_pr.protection"), \
+            client.request.side_effect = [pr, rows, *({"permission": permission, "user":{"id": user_id}}
+                                                      for user_id, permission in permissions), pr]
+            with patch("patchpilot.github_pr.repository"), \
+                    patch("patchpilot.github_pr.protection", return_value=required), \
                     patch("patchpilot.github_pr.branch_sha", side_effect=[self.head, self.head, self.policy.base_sha]), \
                     patch("patchpilot.github_pr.candidate", return_value=b"patch"), \
                     patch("patchpilot.github_pr.read_verified", return_value=(self.report, link)):
                 self.assertEqual(merge_readiness(client, self.policy, 2, 5)["ready_for_manual_merge"], expected)
             self.assertTrue(all(len(call.args) == 1 for call in client.request.call_args_list))
+
+        permission = {"permission":"write", "user":{"id":20}}
+        changed = self.managed(head={**pr["head"], "sha":"f" * 40}, body=pr["body"])
+        for latest, refs in ((changed, [self.head]),
+                             (pr, [self.head, "f" * 40]),
+                             ({**pr, "body":self.policy.marker}, [self.head])):
+            client.request.side_effect = [pr, [approved], permission, latest]
+            with patch("patchpilot.github_pr.repository"), \
+                    patch("patchpilot.github_pr.protection", return_value=1), \
+                    patch("patchpilot.github_pr.branch_sha", side_effect=refs), \
+                    patch("patchpilot.github_pr.candidate", return_value=b"patch"), \
+                    patch("patchpilot.github_pr.read_verified", return_value=(self.report, link)), \
+                    self.assertRaisesRegex(PublicationError, "changed during the approval check"):
+                merge_readiness(client, self.policy, 2, 5)
