@@ -62,10 +62,10 @@ jobs:
           git diff --binary --no-ext-diff --abbrev=8 "$base" "$approved" -- patchpilot/ast_engine.py > evidence/candidate.patch
           echo '312392a21a3c3e5857988cf55a0746fc587c43894af99bf8bb45834c718215e6  evidence/candidate.patch' | sha256sum -c
           PYTHONPATH=. .venv/bin/python -B scripts/verify_repository_milestones.py --bundle evidence/reference.bundle --candidate evidence/candidate.patch --image "$PATCHPILOT_SANDBOX_IMAGE" --report evidence/verification.json
-      - name: Validate existing Issue 2364 reproduction evidence and pinned localization
+      - name: Validate fresh Issue 2364 reproduction evidence and pinned localization
         env:
           DATABASE_URL: postgresql+psycopg://patchpilot_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/patch_ci
-          PATCHPILOT_2364_CI_RUN_ID: '46906548141'
+          PATCHPILOT_2364_CI_RUN_ID: '47258228093'
           PATCHPILOT_2364_CONTROLLER_SHA: 09c3ac5237db30d269d3a67b0a0a705efee98406
           PATCHPILOT_2364_STATIC_ANALYSIS: '1'
           PATCHPILOT_ACTIONS_READ_TOKEN: ${{ github.token }}
