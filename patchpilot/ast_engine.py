@@ -1,4 +1,4 @@
-"""Bounded offline Tree-sitter analysis of a confined repository snapshot."""
+"""Bounded offline syntax and project analysis of a confined repository snapshot."""
 from pathlib import Path, PurePosixPath
 from dataclasses import dataclass, asdict
 from hashlib import sha256
@@ -10,9 +10,12 @@ import sys
 from time import monotonic
 
 from .analysis_report import (
-    MAX_REPORT_BYTES, MODULE_EXTENSIONS, UNSUPPORTED_SOURCE, analysis_report, report_bytes, safe_identifier, safe_path,
+    MAX_REPORT_BYTES, MODULE_EXTENSIONS, SOURCE_EXTENSIONS, UNSUPPORTED_SOURCE,
+    analysis_report, report_bytes, safe_identifier, safe_path,
 )
 from .bounded_process import OutputLimitExceeded, run_bounded
+from .project_intelligence import METADATA_LIMIT, METADATA_NAMES, is_metadata, parse_metadata, resolve_metadata
+from .python_analysis import parse_python, resolve_python_relative
 from .repository_inventory import EXCLUDED, inventory, InventoryLimitExceeded, InventoryLimits
 
 from tree_sitter import Language, Parser
@@ -106,14 +109,19 @@ def _statement_facts(body, source):
 def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_imports=10000):
     """Extract syntax facts. Callers are responsible for authorizing and bounding input."""
     suffix = PurePosixPath(path).suffix.lower()
+    if min(max_nodes, max_symbols, max_imports) <= 0:
+        raise ValueError('Node limit must be positive')
+    if suffix == '.py' or is_metadata(path):
+        facts = (parse_metadata(path, text) if is_metadata(path) else
+                 parse_python(path, text, ParserLimitExceeded, max_nodes=max_nodes,
+                              max_symbols=max_symbols, max_imports=max_imports))
+        return {'path': path, 'source_sha256': sha256(text.encode('utf-8')).hexdigest(), **facts}
     if suffix in {'.ts', '.tsx'}:
         grammar = tree_sitter_typescript.language_tsx if suffix == '.tsx' else tree_sitter_typescript.language_typescript
     elif suffix in {'.js', '.jsx', '.mjs', '.cjs'}:
         grammar = tree_sitter_javascript.language
     else:
         raise ValueError('Unsupported file type')
-    if min(max_nodes, max_symbols, max_imports) <= 0:
-        raise ValueError('Node limit must be positive')
     source = text.encode('utf-8')
     tree = Parser(Language(grammar())).parse(source)
     symbols, imports, exports, diagnostics = [], [], [], []
@@ -292,43 +300,66 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
     """Analyze inventoried source in isolated child processes; no repository code is run."""
     if min(parser_limits.timeout_seconds, parser_limits.memory_bytes, parser_limits.max_nodes,
            parser_limits.max_symbols, parser_limits.max_imports, parser_limits.max_file_bytes) <= 0:
-        return analysis_report(reason='invalid_limits', failed=True)
+        return analysis_report(reason='invalid_limits', failed=True, metadata=[])
     deadline = monotonic() + inventory_limits.timeout_seconds
     try:
         catalog, texts = inventory(root, limits=inventory_limits, check=check, secure=True,
                                    verified_files=verified_files, root_identity=root_identity)
     except InventoryLimitExceeded as exc:
-        return analysis_report(inventory=exc.inventory, reason=exc.reason, partial=True)
+        return analysis_report(inventory=exc.inventory, reason=exc.reason, partial=True, metadata=[])
     except (OSError, ValueError, TimeoutError) as exc:
-        return analysis_report(reason=type(exc).__name__, failed=True)
-    eligible = {path for path in texts if safe_path(path) and PurePosixPath(path).suffix.lower() in MODULE_EXTENSIONS}
+        return analysis_report(reason=type(exc).__name__, failed=True, metadata=[])
+    observed = {path for path in texts if safe_path(path)}
+    eligible = {path for path in observed if PurePosixPath(path).suffix.lower() in SOURCE_EXTENSIONS}
     if verified_files is not None:
         seen = {item['path'] for item in catalog['files']}
         missing = [{'path': path, 'skipped': 'unsafe_or_changed'} for path in sorted(verified_files)
-                   if path not in seen and PurePosixPath(path).suffix.lower() in (*MODULE_EXTENSIONS, *UNSUPPORTED_SOURCE)
+                   if path not in seen and (is_metadata(path) or
+                                            PurePosixPath(path).suffix.lower() in (*SOURCE_EXTENSIONS, *UNSUPPORTED_SOURCE))
                    and not any(part.lower() in EXCLUDED for part in PurePosixPath(path).parts[:-1])]
         catalog = {**catalog, 'files': [*catalog['files'], *missing]}
-    files = []
+    files, metadata = [], []
+    manifest_roots = {name: set() for name in METADATA_NAMES}
     output_bytes = 0
-    for path in sorted(eligible):
-        source = texts[path]
+
+    def parse(path):
         check()
         remaining = deadline - monotonic()
         if remaining <= 0:
-            return analysis_report(files=files, inventory=catalog, reason='analysis_timeout', partial=True)
-        record = parse_file(path, source, max_nodes=parser_limits.max_nodes,
-                            max_symbols=parser_limits.max_symbols, max_imports=parser_limits.max_imports,
-                            timeout_seconds=min(parser_limits.timeout_seconds, remaining),
-                            memory_bytes=parser_limits.memory_bytes, max_file_bytes=parser_limits.max_file_bytes)
+            return {'path': path, 'parse_status': 'analysis_timeout'}
+        return parse_file(path, texts[path], max_nodes=parser_limits.max_nodes,
+                          max_symbols=parser_limits.max_symbols, max_imports=parser_limits.max_imports,
+                          timeout_seconds=min(parser_limits.timeout_seconds, remaining),
+                          memory_bytes=parser_limits.memory_bytes, max_file_bytes=parser_limits.max_file_bytes)
+
+    for path in sorted(path for path in observed if is_metadata(path))[:METADATA_LIMIT]:
+        record = parse(path)
+        if record['parse_status'] == 'analysis_timeout':
+            break
+        if record['parse_status'] == 'ok':
+            location = PurePosixPath(path)
+            manifest_roots[location.name].add(location.parent.as_posix())
+        metadata.append(record)
+    observed_source = {path for path in observed if PurePosixPath(path).suffix.lower() in (*SOURCE_EXTENSIONS, *UNSUPPORTED_SOURCE)}
+    metadata = [resolve_metadata(record, observed_source, manifest_roots) for record in metadata]
+
+    for path in sorted(eligible):
+        record = parse(path)
+        if record['parse_status'] == 'analysis_timeout':
+            return analysis_report(files=files, inventory=catalog, reason='analysis_timeout', partial=True, metadata=metadata)
         for item in record.get('imports', []) + record.get('exports', []):
             module = item.get('module')
             if not module or item.get('resolution') != 'unresolved_relative':
+                continue
+            if path.lower().endswith('.py'):
+                if match := resolve_python_relative(path, item, eligible):
+                    item.update(resolution='resolved', resolved_path=match)
                 continue
             resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), module))
             if resolved == '..' or resolved.startswith('../') or resolved.startswith('/'):
                 item['resolution'] = 'outside_workspace'
                 continue
-            candidates = [resolved]
+            candidates = [resolved] if PurePosixPath(resolved).suffix.lower() in MODULE_EXTENSIONS else []
             # TypeScript source commonly names the emitted JS path in ESM imports.
             if path.endswith(('.ts', '.tsx')) and resolved.endswith('.js'):
                 candidates += [resolved[:-3] + ext for ext in ('.ts', '.tsx')]
@@ -340,9 +371,9 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
                 item['resolved_path'] = match
         output_bytes += report_bytes(record)
         if output_bytes > MAX_REPORT_BYTES:
-            return analysis_report(files=files, inventory=catalog, reason='analysis_output_limit', partial=True)
+            return analysis_report(files=files, inventory=catalog, reason='analysis_output_limit', partial=True, metadata=metadata)
         files.append(record)
-    return analysis_report(files=files, inventory=catalog)
+    return analysis_report(files=files, inventory=catalog, metadata=metadata)
 
 
 def _serve_parser():

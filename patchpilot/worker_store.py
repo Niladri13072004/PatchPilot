@@ -7,7 +7,7 @@ from uuid import UUID
 
 from sqlalchemy import or_, select
 
-from .analysis_report import (MAX_REPORT_BYTES, MODULE_EXTENSIONS, SCHEMA_VERSION, UNSUPPORTED_SOURCE,
+from .analysis_report import (MAX_REPORT_BYTES, SCHEMA_VERSION, SOURCE_EXTENSIONS, UNSUPPORTED_SOURCE,
                               legacy_report, navigation_facts, normalize_report, report_bytes)
 from .fixture import canonical_json, sha256
 from .fixture_git import BASE_COMMIT
@@ -15,6 +15,7 @@ from .intake_schema import execution_authorizations, issue_preflights, repair_se
 from .intake_store import ACTIVE_STATUSES, IntakeError, IntakeStore, now, session_select, session_view, utc
 from .localization import build_report
 from .manifest import manifest
+from .project_intelligence import SOURCE_LANGUAGES, is_metadata
 from .repair import Attempt, validate_evaluation
 from .repair_target import targets
 from .repository_inventory import EXCLUDED
@@ -224,15 +225,31 @@ class WorkerStore(IntakeStore):
                         fact['parse_status'] == 'ok' and fact.get('source_sha256') != scope['source_sha256'])
                     for fact in projected['files']):
                 raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Analysis facts did not match the pinned source')
+            if (scope['kind'] == 'pinned_file' and 'project_intelligence' in projected
+                    and any(row['path'] != scope['path'] for row in projected['inventory']['files'])):
+                raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Project evidence exceeded the pinned source scope')
             verified = workspace.get('verified_files')
             if verified is not None:
                 parsed = {fact['path']: fact.get('source_sha256') for fact in projected['files']
                           if fact['parse_status'] == 'ok'}
                 if any(not digest or digest != verified.get(path) for path, digest in parsed.items()):
                     raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Analysis facts did not match the verified snapshot')
+                if (projects := projected.get('project_intelligence')) is not None:
+                    metadata = {row['path']: row['source_sha256'] for row in projects['metadata']
+                                if row['status'] == 'parsed'}
+                    observed = {row['path'] for row in projected['inventory']['files'] if not row['skipped']
+                                and PurePosixPath(row['path']).suffix.lower() in SOURCE_LANGUAGES}
+                    if (observed - verified.keys() or any(row['path'] not in verified for row in projects['metadata'])
+                            or any(verified.get(path) != checksum for path, checksum in metadata.items())):
+                        raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Project evidence did not match the verified snapshot')
+                    if projects['status'] == 'complete' and any(
+                            is_metadata(path) and path not in metadata
+                            and not any(part.lower() in EXCLUDED for part in PurePosixPath(path).parts[:-1])
+                            for path in verified):
+                        raise IntakeError(409, 'ANALYSIS_COVERAGE_MISMATCH', 'Complete analysis omitted verified project metadata')
                 if projected['coverage']['status'] == 'complete':
                     expected = {name for name in verified if
-                                PurePosixPath(name).suffix.lower() in (*MODULE_EXTENSIONS, *UNSUPPORTED_SOURCE)
+                                PurePosixPath(name).suffix.lower() in (*SOURCE_EXTENSIONS, *UNSUPPORTED_SOURCE)
                                 and not any(part.lower() in EXCLUDED for part in PurePosixPath(name).parts[:-1])}
                     if expected - parsed.keys():
                         raise IntakeError(409, 'ANALYSIS_COVERAGE_MISMATCH', 'Complete analysis omitted verified source')

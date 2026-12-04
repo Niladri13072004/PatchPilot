@@ -1,0 +1,61 @@
+{
+  "python": {
+    "files": {
+      "pyproject.toml": "[build-system]\nbuild-backend = 'hatchling.build'\nrequires = ['hatchling']\n[project]\nname = 'private_package_name_canary'\ndependencies = ['fastapi>=1', 'unrecognized_dependency_canary']\n[project.scripts]\nhello = 'demo.cli:main'\n[tool.pytest.ini_options]\naddopts = 'private_test_options_canary'\n",
+      "src/demo/__init__.py": "",
+      "src/demo/cli.py": "from .util import go as run\ndef main(token='python_literal_canary'):\n    return run(token)\nraise RuntimeError('analysis must never execute this module')\n",
+      "src/demo/util.py": "async def go(value):\n    return value\n",
+      "tests/example_test.py": "def test_main():\n    assert True\n"
+    },
+    "projects": [
+      {"root":".","kinds":["python_project"],"languages":["Python"],"frameworks":[["fastapi","pyproject.toml","project.dependencies"]],"build_targets":[["python_package","pyproject.toml","build-system.build-backend"]],"packages":["src/demo"],"entry_points":["src/demo/cli.py"],"scripts":["project.scripts"],"test_conventions":["python_test_filename","tests_directory"]}
+    ],
+    "workspaces": []
+  },
+  "javascript": {
+    "files": {
+      "package.json": "{\"main\":\"./src/main.js\",\"dependencies\":{\"express\":\"private_version_canary\"},\"scripts\":{\"build\":\"private_command_body_canary\",\"test\":\"jest\"}}",
+      "src/main.js": "export function start() { throw new Error('javascript_literal_canary'); }",
+      "tests/cli.test.js": "export function testStart() {}"
+    },
+    "projects": [
+      {"root":".","kinds":["node_package"],"languages":["JavaScript"],"frameworks":[["express","package.json","dependencies"]],"build_targets":[["build","package.json","scripts.build"]],"packages":[],"entry_points":["src/main.js"],"scripts":["build","test"],"test_conventions":["javascript_test_suffix","tests_directory"]}
+    ],
+    "workspaces": []
+  },
+  "typescript": {
+    "files": {
+      "tsconfig.json": "{ /* comment_canary */ \"compilerOptions\": {\"noEmit\": true,}, }",
+      "src/index.ts": "export interface Item { id: string }",
+      "src/item.spec.ts": "export function testItem(item: number): number { return item; }"
+    },
+    "projects": [
+      {"root":".","kinds":["typescript_project"],"languages":["TypeScript"],"frameworks":[],"build_targets":[["typecheck","tsconfig.json","compilerOptions.noEmit"]],"packages":[],"entry_points":[],"scripts":[],"test_conventions":["typescript_test_suffix"]}
+    ],
+    "workspaces": []
+  },
+  "mixed": {
+    "files": {
+      "package.json": "{\"private\":true,\"workspaces\":{\"packages\":[\"apps/*\",\"libs/core\"]}}",
+      "pyproject.toml": "[tool.uv.workspace]\nmembers = ['services/*']\nexclude = ['services/aux']\n",
+      "apps/web/package.json": "{\"main\":\"src/index.tsx\",\"dependencies\":{\"react\":\"*\"},\"scripts\":{\"dev\":\"vite\"}}",
+      "apps/web/tsconfig.json": "{\"compilerOptions\":{}}",
+      "apps/web/src/index.tsx": "export const Heading = () => <h1>hello</h1>;",
+      "libs/core/package.json": "{\"exports\":{\".\":\"./core.mjs\"}}",
+      "libs/core/core.mjs": "export const add = (a, b) => a + b;",
+      "services/api/pyproject.toml": "[project]\nname = 'api'\ndependencies = ['flask']\n",
+      "services/api/api/__init__.py": "class App: pass\n",
+      "services/api/api/__main__.py": "def main(): pass\n",
+      "services/aux/pyproject.toml": "[project]\nname = 'aux'\n",
+      "services/aux/lib.py": "def helper(): pass\n"
+    },
+    "projects": [
+      {"root":".","kinds":["node_package","python_project"],"languages":[],"frameworks":[],"build_targets":[],"packages":[],"entry_points":[],"scripts":[],"test_conventions":[]},
+      {"root":"apps/web","kinds":["node_package","typescript_project"],"languages":["TypeScript"],"frameworks":[["react","apps/web/package.json","dependencies"]],"build_targets":[["compile","apps/web/tsconfig.json","typescript_configuration"]],"packages":[],"entry_points":["apps/web/src/index.tsx"],"scripts":["dev"],"test_conventions":[]},
+      {"root":"libs/core","kinds":["node_package"],"languages":["JavaScript"],"frameworks":[],"build_targets":[],"packages":[],"entry_points":["libs/core/core.mjs"],"scripts":[],"test_conventions":[]},
+      {"root":"services/api","kinds":["python_project"],"languages":["Python"],"frameworks":[["flask","services/api/pyproject.toml","project.dependencies"]],"build_targets":[],"packages":["services/api/api"],"entry_points":["services/api/api/__main__.py"],"scripts":[],"test_conventions":[]},
+      {"root":"services/aux","kinds":["python_project"],"languages":["Python"],"frameworks":[],"build_targets":[],"packages":[],"entry_points":[],"scripts":[],"test_conventions":[]}
+    ],
+    "workspaces": [[".","package.json","workspaces",["apps/web","libs/core"]],[".","pyproject.toml","tool.uv.workspace",["services/api"]]]
+  }
+}

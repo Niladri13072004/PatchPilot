@@ -7,6 +7,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 from time import monotonic
+from .project_intelligence import SOURCE_LANGUAGES as LANGUAGES
 from .secure_workspace import WorkspaceAccessUnavailable, open_root, open_beneath, read_regular
 
 
@@ -20,8 +21,6 @@ class InventoryLimits:
 
 
 EXCLUDED = {'.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '__pycache__', '.cache', '.venv'}
-LANGUAGES = {'.ts': 'TypeScript', '.tsx': 'TypeScript', '.js': 'JavaScript', '.jsx': 'JavaScript',
-             '.mjs': 'JavaScript', '.cjs': 'JavaScript', '.py': 'Python'}
 SECRET_NAMES = {'.env', '.npmrc', '.pypirc', '.netrc', 'credentials', 'id_rsa', 'id_ed25519'}
 INSTRUCTIONS = {'agents.md', 'contributing.md', 'readme.md'}
 
@@ -115,8 +114,8 @@ def inventory(root: Path, *, limits: InventoryLimits = InventoryLimits(), check=
                 raise InventoryLimitExceeded('inventory_file_limit', 'Repository exceeds inventory file count limit')
             ext = path.suffix.lower()
             lower = child.name.lower()
-            test = (lower.startswith('test_') or lower.endswith(('.test.ts', '.test.tsx', '.test.js', '.test.jsx',
-                    '.spec.ts', '.spec.tsx', '.spec.js', '.spec.jsx')) or '__tests__' in path.parts)
+            test = (lower.startswith('test_') or lower.endswith('_test.py') or
+                    (ext in LANGUAGES and path.stem.lower().endswith(('.test', '.spec'))) or '__tests__' in path.parts)
             config = lower in {'package.json', 'tsconfig.json', 'dockerfile', 'pyproject.toml'} or lower.endswith('.config.js')
             category = ('test' if test else 'instruction' if lower in INSTRUCTIONS else 'configuration' if config
                         else 'source' if ext in LANGUAGES else 'documentation' if ext in {'.md', '.rst', '.txt'}

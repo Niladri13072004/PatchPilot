@@ -1,6 +1,7 @@
 from uuid import uuid4
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import sys
 import unittest
 import test_worker_lifecycle
 from patchpilot.github import PublicRepository
@@ -187,3 +188,82 @@ class AnalysisStoreTests(unittest.TestCase):
         self.assertEqual(result['schema_version'], 1)
         self.assertEqual(result['coverage']['status'], 'unknown')
         self.assertEqual(result['files'][0]['symbols'][0]['name'], 'f')
+
+    def test_project_evidence_is_sanitized_and_bound_to_verified_snapshot(self):
+        from patchpilot.analysis_report import normalize_report
+        from patchpilot.ast_engine import parse_file
+        from patchpilot.project_intelligence import resolve_metadata
+
+        session = self.queue()
+        lease, _ = self.store.claim(self.worker)
+        attempt = uuid4()
+        root = Path(self.enterContext(TemporaryDirectory()))
+        repository = PublicRepository(1, 'test/cartons', 'main', BASE_COMMIT)
+        self.store.reserve_workspace(lease, attempt, root, repository)
+        self.store.workspace_lease(lease, attempt, {'DOWNLOADING'}, 'IN_USE')
+        source = parse_file('src/app.py', 'def start(value="source_literal_canary"): return value')
+        declaration = parse_file('pyproject.toml', '''[project]
+name = "package_name_canary"
+dependencies = ["fastapi @ https://registry.invalid/dependency_url_canary"]
+[project.scripts]
+cli = "app:start"
+[tool.pytest.ini_options]
+addopts = "arbitrary_value_canary"
+''')
+        declaration = resolve_metadata(declaration, {'src/app.py'}, {})
+        snapshot = {item['path']: item['source_sha256'] for item in (source, declaration)}
+        workspace = {'attempt_id': attempt, 'session_id': session, **vars(repository), 'verified_files': snapshot}
+        self.store.begin_repository_analysis(lease, workspace)
+        report = analysis_report(files=[source], inventory={'files': [{'path': path} for path in snapshot]},
+                                 metadata=[declaration])
+        with self.assertRaisesRegex(IntakeError, 'Project evidence did not match'):
+            self.store.finish_repository_analysis(lease, {**workspace, 'verified_files': {
+                **snapshot, 'pyproject.toml': 'c' * 64}}, report)
+        with self.assertRaisesRegex(IntakeError, 'omitted verified project metadata'):
+            self.store.finish_repository_analysis(lease, {**workspace, 'verified_files': {
+                **snapshot, 'plugin/package.json': 'c' * 64}}, report)
+        with self.assertRaisesRegex(IntakeError, 'Project evidence did not match'):
+            self.store.finish_repository_analysis(lease, workspace, analysis_report(
+                files=[source], inventory={'files': [{'path': path} for path in (*snapshot, 'fake.ts')]},
+                metadata=[declaration]))
+        report['project_intelligence']['raw'] = 'injected_metadata_canary'
+        report['project_intelligence']['projects'][0]['frameworks'].append({'name': 'injected_framework_canary'})
+        self.store.finish_repository_analysis(lease, workspace, report)
+        response = self.client.get(f'/api/v1/repairs/{session}/analysis')
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('_canary', response.text)
+        result = response.json()['analysis']['result']
+        facts = result['project_intelligence']['projects'][0]
+        self.assertEqual(facts['frameworks'], [{'name':'fastapi', 'evidence':{
+            'path':'pyproject.toml', 'field':'project.dependencies'}}])
+        self.assertEqual(facts['entry_points'][0]['target'], 'src/app.py')
+        self.assertEqual(normalize_report(result, result['scope'])['project_intelligence'], result['project_intelligence'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux openat2 for the real project analysis worker')
+    def test_worker_persists_python_and_project_facts_from_a_verified_workspace(self):
+        from hashlib import sha256
+        from patchpilot.worker import analyze_prepared_workspace
+
+        session = self.queue()
+        lease, _ = self.store.claim(self.worker)
+        attempt = uuid4()
+        root = Path(self.enterContext(TemporaryDirectory()))
+        files = {'pyproject.toml': b'[project]\ndependencies=["flask"]\n',
+                 'api.py': b'def locate(item): return item\nraise RuntimeError("must never execute")\n'}
+        for path, payload in files.items():
+            (root / path).write_bytes(payload)
+        repository = PublicRepository(1, 'test/cartons', 'main', BASE_COMMIT)
+        self.store.reserve_workspace(lease, attempt, root, repository)
+        self.store.workspace_lease(lease, attempt, {'DOWNLOADING'}, 'IN_USE')
+        stat = root.stat()
+        workspace = {'attempt_id': attempt, 'session_id': session, **vars(repository), 'path': str(root),
+                     'root_identity': (stat.st_dev, stat.st_ino),
+                     'verified_files': {path: sha256(payload).hexdigest() for path, payload in files.items()}}
+        analyze_prepared_workspace(workspace, lambda: None, self.store, lease)
+        response = self.client.get(f'/api/v1/repairs/{session}/analysis')
+        self.assertEqual(response.status_code, 200)
+        report = response.json()['analysis']['result']
+        self.assertEqual(report['coverage']['status'], 'complete')
+        self.assertEqual(report['files'][0]['symbols'][0]['name'], 'locate')
+        self.assertEqual(report['project_intelligence']['projects'][0]['frameworks'][0]['name'], 'flask')
+        self.assertEqual(report['provenance']['session_id'], str(session))

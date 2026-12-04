@@ -4,18 +4,21 @@ import json
 from pathlib import PurePosixPath
 import re
 
+from .project_intelligence import project_report
+
 from .github import SECRET_PATTERN
 
 
 SCHEMA_VERSION = 2
 MAX_REPORT_BYTES = 4 * 1024 * 1024
 MODULE_EXTENSIONS = ('.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs')
-UNSUPPORTED_SOURCE = frozenset(('.py', '.mts', '.cts'))
+SOURCE_EXTENSIONS = (*MODULE_EXTENSIONS, '.py')
+UNSUPPORTED_SOURCE = frozenset(('.mts', '.cts'))
 FILE_STATES = ('parsed', 'skipped', 'unsupported', 'failed', 'truncated')
 TRUNCATION = {'depth_limit', 'file_size_limit', 'total_bytes_limit', 'parser_output_limit',
               'analysis_timeout', 'analysis_output_limit', 'timeout',
               'parser_resource_limit', 'resource_or_process_failure', 'flow_limit',
-              'inventory_timeout', 'directory_entry_limit', 'inventory_file_limit'}
+              'inventory_timeout', 'directory_entry_limit', 'inventory_file_limit', 'metadata_file_limit'}
 SKIPS = {'excluded_directory', 'sensitive_filename', 'unsupported_file_type', 'special_file',
          'unsafe_or_changed', 'link', 'binary', 'non_utf8', 'out_of_scope'} | TRUNCATION
 PARSE_STATES = {'ok', 'error', 'invalid_input', 'invalid_path', 'invalid_limits', 'unsupported_file_type',
@@ -147,13 +150,13 @@ def _file_coverage(row, file, pending):
         if state in TRUNCATION or file.get('flow_truncated'):
             return 'truncated', 'flow_limit' if file.get('flow_truncated') else state
         return ('parsed', None) if state == 'ok' else ('failed', state)
-    if suffix in MODULE_EXTENSIONS:
+    if suffix in SOURCE_EXTENSIONS:
         return ('failed', skip or 'process_error') if skip else ('truncated', pending)
     return 'skipped', skip or 'out_of_scope'
 
 
 def analysis_report(*, files=(), inventory=None, reason=None, failed=False, partial=False, scope=None,
-                    omitted=0, summary_counts=None):
+                    omitted=0, summary_counts=None, metadata=None):
     """Construct a report from structured facts. Do not retain raw source or arbitrary fields."""
     inventory = inventory or {}
     source = [item for raw in files if (item := _file(raw)) is not None]
@@ -216,12 +219,19 @@ def analysis_report(*, files=(), inventory=None, reason=None, failed=False, part
             report['scope'] = {'kind': 'pinned_file', 'path': safe_path(scope.get('path')),
                                'git_blob_sha': _digest(scope.get('git_blob_sha'), 40),
                                'source_sha256': _digest(scope.get('source_sha256'), 64)}
+    if metadata is not None:
+        report['project_intelligence'] = project_report(metadata, entries, incomplete=incomplete or failed,
+                                                       safe_path=safe_path, digest=_digest, truncation=TRUNCATION,
+                                                       summary=reason == 'analysis_output_limit' and not entries)
     if report_bytes(report) > MAX_REPORT_BYTES:
         counts['truncated'] += counts['parsed']
         counts['parsed'] = 0
         report.update(status='partial', reason='analysis_output_limit', files=[])
         report['coverage'].update(status='partial', omitted_detail_entries=len(entries) + hidden)
         report['inventory']['files'] = []
+        if metadata is not None:
+            report['project_intelligence'] = project_report((), (), incomplete=True, safe_path=safe_path,
+                                                           digest=_digest, truncation=TRUNCATION, summary=True)
     return report
 
 
@@ -229,10 +239,11 @@ def normalize_report(result, scope):
     if result.get('schema_version') != SCHEMA_VERSION:
         raise ValueError('Unsupported analysis schema')
     coverage = result['coverage']
+    metadata = result['project_intelligence']['metadata'] if 'project_intelligence' in result else None
     return analysis_report(files=result['files'], inventory=result['inventory'], reason=result.get('reason'),
                            failed=coverage['status'] == 'failed', partial=result['status'] == 'partial',
                            scope=scope, omitted=coverage['omitted_detail_entries'],
-                           summary_counts=coverage['counts'])
+                           summary_counts=coverage['counts'], metadata=metadata)
 
 
 def legacy_report(result):

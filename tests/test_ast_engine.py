@@ -210,7 +210,7 @@ class ExtractionEdgeCases(unittest.TestCase):
     def test_empty_unsupported_and_omitted_subtree_never_report_complete(self):
         for files, texts, expected in [
             ([], {}, 'empty'),
-            ([{'path':'only.py', 'skipped':None}], {'only.py':'pass'}, 'unsupported'),
+            ([{'path':'only.mts', 'skipped':None}], {'only.mts':'export {};'}, 'unsupported'),
             ([{'path':'ok.ts', 'skipped':None}, {'path':'too/deep', 'skipped':'depth_limit'}],
              {'ok.ts':'const value = 1;'}, 'partial'),
         ]:
@@ -226,7 +226,7 @@ class ExtractionEdgeCases(unittest.TestCase):
     def test_coverage_buckets_and_parser_output_limit(self):
         rows = [
             {'path':'ok.js', 'skipped':None}, {'path':'bad.ts', 'skipped':None},
-            {'path':'source.py', 'skipped':None}, {'path':'test.env', 'skipped':'sensitive_filename'},
+            {'path':'source.cts', 'skipped':None}, {'path':'test.env', 'skipped':'sensitive_filename'},
             {'path':'oversized.ts', 'skipped':'file_size_limit'},
         ]
         with patch('patchpilot.ast_engine.inventory', return_value=(
