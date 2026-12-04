@@ -6,8 +6,8 @@ from zipfile import ZipFile
 
 from patchpilot.fixture import sha256
 from patchpilot.github_pr import (
-    CHECK, CHECK_APP_ID, GitHubPRClient, HEAD, PRPolicy, PublicationError, protection, publish, read_verified,
-    revise, reviews,
+    CHECK, CHECK_APP_ID, GitHubPRClient, HEAD, PRPolicy, PublicationError, merge_readiness,
+    pr_body, protection, publish, read_verified, revise, reviews,
 )
 
 
@@ -17,6 +17,12 @@ class GitHubPRTests(unittest.TestCase):
     report = {"attempt":{"base_commit_sha":"c" * 40, "diff_sha256":"d" * 64,
                          "expected_applied_diff_sha256":"e" * 64, "image_id":"sha256:" + "f" * 64},
               "tests":[{"stage":"BASELINE", "check_id":"repro", "status":"FAILED", "exit_code":1}]}
+
+    def managed(self, **fields):
+        return {"number":2, "state":"open", "body":self.policy.marker, "mergeable_state":"blocked",
+                "head":{"sha":self.head, "ref":HEAD, "repo":{"id":17}},
+                "base":{"sha":self.policy.base_sha, "ref":"main", "repo":{"id":17}},
+                "user":{"id":10}, "draft":False, "html_url":"https://github.com/owner/fixture/pull/2", **fields}
 
     def test_native_protection_requires_review_and_trusted_app(self):
         policy = self.policy
@@ -29,6 +35,8 @@ class GitHubPRTests(unittest.TestCase):
         client.request.side_effect = [base, {"lock_branch":{"enabled":True}, "enforce_admins":{"enabled":True}}]
         protection(client, policy, creating=True)
         for bad in ({"enforce_admins":{"enabled":False}}, {"required_pull_request_reviews":None},
+                    {"required_pull_request_reviews":{**base["required_pull_request_reviews"],
+                                                       "bypass_pull_request_allowances":{"users":[{"id":1}]}}},
                     {"required_status_checks":{"strict":True, "checks":[{"context":CHECK, "app_id":1}]}}):
             client.request.side_effect = None
             client.request.return_value = {**base, **bad}
@@ -36,8 +44,7 @@ class GitHubPRTests(unittest.TestCase):
                 protection(client, policy)
 
     def test_publish_verifies_head_and_reuses_existing_pr(self):
-        pr = {"number":2, "state":"open", "head":{"sha":self.head, "ref":HEAD},
-              "base":{"repo":{"id":17}}, "body":self.policy.marker}
+        pr = self.managed()
         client = Mock(spec=GitHubPRClient)
         issue = {"number":1, "state":"open", "title":"Partial cartons"}
         writes = []
@@ -47,6 +54,8 @@ class GitHubPRTests(unittest.TestCase):
                 return found
             if "/issues/" in path:
                 return issue
+            if method == "GET" and "/pulls/2" in path:
+                return found[0]
             writes.append(method)
             found[:] = [{**pr, "body":payload["body"]}]
             return found[0]
@@ -71,7 +80,7 @@ class GitHubPRTests(unittest.TestCase):
     def test_reviews_keep_the_commit_of_requested_changes(self):
         client = Mock(spec=GitHubPRClient)
         client.request.side_effect = [
-            {"body":self.policy.marker, "head":{"ref":HEAD, "sha":self.head}, "mergeable_state":"blocked"},
+            self.managed(),
             [{"user":{"login":"reviewer"}, "state":"CHANGES_REQUESTED", "commit_id":"c" * 40,
               "body":"Keep existing controls.", "html_url":"https://github.com/review"}],
         ]
@@ -83,37 +92,43 @@ class GitHubPRTests(unittest.TestCase):
     def test_revision_fast_forwards_then_dispatches_for_exact_head(self):
         client = Mock(spec=GitHubPRClient)
         previous = "c" * 40
-        pr = {"state":"open", "body":self.policy.marker,
-              "head":{"ref":HEAD, "sha":previous, "repo":{"id":17}},
-              "base":{"ref":"main", "sha":self.policy.base_sha, "repo":{"id":17}}}
-        workflow = {"state":"active", "path":".github/workflows/patchpilot-pr-fixture.yml"}
+        pr = self.managed(head={"ref":HEAD, "sha":previous, "repo":{"id":17}})
+        workflow = {"id":13, "state":"active", "path":".github/workflows/patchpilot-pr-fixture.yml"}
         client.request.side_effect = [pr, workflow, {"sha":self.head, "parents":[{"sha":previous}]},
-                                      None, {"workflow_run_id":42}]
+                                      None, None, {"check_runs":[]}, {"workflow_run_id":42}]
         with patch("patchpilot.github_pr.repository"), patch("patchpilot.github_pr.protection"), \
                 patch("patchpilot.github_pr.candidate"), \
                 patch("patchpilot.github_pr.branch_sha", side_effect=[previous, self.head]):
             result = revise(client, self.policy, 2, self.head)
         self.assertEqual(result, {"number":2, "head_sha":self.head, "workflow_run_id":42})
-        self.assertEqual([call.args[1:] for call in client.request.call_args_list[-2:]], [
-            ("PATCH", {"sha":self.head, "force":False}),
-            ("POST", {"ref":"main", "inputs":{"head_sha":self.head}}),
-        ])
+        writes = [call.args[1:] for call in client.request.call_args_list if len(call.args) > 1]
+        self.assertIn("Revision awaiting verification", writes[0][1]["body"])
+        self.assertEqual(writes[1:], [("PATCH", {"sha":self.head, "force":False}),
+                                      ("POST", {"ref":"main", "inputs":{"head_sha":self.head}})])
 
         pr["head"]["sha"] = self.head
         client.request.reset_mock()
-        client.request.side_effect = [pr, workflow, {"workflow_run_id":43}]
+        check = {"name":CHECK, "app":{"id":CHECK_APP_ID}, "head_sha":self.head,
+                 "external_id":"42:1", "status":"in_progress", "conclusion":None}
+        run = {"id":42, "workflow_id":13, "head_sha":self.policy.base_sha, "event":"workflow_dispatch",
+               "conclusion":None, "repository":{"id":17}, "run_attempt":1}
+        client.request.side_effect = [pr, workflow, {"check_runs":[check]}, run]
+        with patch("patchpilot.github_pr.repository"), patch("patchpilot.github_pr.protection"), \
+                patch("patchpilot.github_pr.candidate"), \
+                patch("patchpilot.github_pr.branch_sha", return_value=self.head):
+            self.assertEqual(revise(client, self.policy, 2, self.head)["workflow_run_id"], 42)
+        self.assertTrue(all(len(call.args) == 1 for call in client.request.call_args_list))
+        client.request.side_effect = [pr, workflow, {"check_runs":[check]}, {**run, "workflow_id":19},
+                                      {"workflow_run_id":43}]
         with patch("patchpilot.github_pr.repository"), patch("patchpilot.github_pr.protection"), \
                 patch("patchpilot.github_pr.candidate"), \
                 patch("patchpilot.github_pr.branch_sha", return_value=self.head):
             self.assertEqual(revise(client, self.policy, 2, self.head)["workflow_run_id"], 43)
-        self.assertFalse(any(call.args[1:2] == ("PATCH",) for call in client.request.call_args_list))
 
     def test_revision_rejects_wrong_pr_or_non_fast_forward_before_writes(self):
         client = Mock(spec=GitHubPRClient)
         previous = "c" * 40
-        pr = {"state":"open", "body":self.policy.marker,
-              "head":{"ref":HEAD, "sha":previous, "repo":{"id":17}},
-              "base":{"ref":"main", "sha":self.policy.base_sha, "repo":{"id":17}}}
+        pr = self.managed(head={"ref":HEAD, "sha":previous, "repo":{"id":17}})
         workflow = {"state":"active", "path":".github/workflows/patchpilot-pr-fixture.yml"}
         cases = [[{**pr, "head":{**pr["head"], "repo":{"id":18}}}],
                  [pr, workflow, {"sha":self.head, "parents":[{"sha":self.policy.base_sha}]}]]
@@ -130,8 +145,8 @@ class GitHubPRTests(unittest.TestCase):
     def test_verification_requires_matching_artifact_and_check_identity(self):
         client = Mock(spec=GitHubPRClient)
         candidate = b"patch"
-        check = {"name":CHECK, "head_sha":self.head, "conclusion":"success", "app":{"id":CHECK_APP_ID},
-                 "external_id":"5:1", "details_url":"https://github.com/owner/fixture/runs/123"}
+        check = {"id":9, "name":CHECK, "head_sha":self.head, "conclusion":"success", "app":{"id":CHECK_APP_ID},
+                 "external_id":"5:1", "details_url":"https://github.com/owner/fixture/actions/runs/5"}
 
         def run(*, verdict="VERIFIED", check_row=check, artifact_head=self.head):
             evidence = BytesIO()
@@ -139,7 +154,7 @@ class GitHubPRTests(unittest.TestCase):
                       "attempt":{**self.report["attempt"], "image_digest":"sha256:" + "a" * 64}}
             with ZipFile(evidence, "w") as archive:
                 archive.writestr("verification.json", json.dumps({
-                    "run_id":5, "run_attempt":1, "repository_id":17, "base_sha":self.policy.base_sha,
+                    "run_id":5, "run_attempt":1, "repository_id":17, "base_sha":self.policy.base_sha, "check_id":9,
                     "head_sha":artifact_head, "patch_sha256":sha256(candidate), "report":report,
                 }))
             raw = evidence.getvalue()
@@ -159,8 +174,33 @@ class GitHubPRTests(unittest.TestCase):
                 return result
 
         self.assertEqual(run()[0]["verdict"], "VERIFIED")
+        self.assertEqual(run(check_row={**check, "details_url":"https://github.com/owner/fixture/runs/9"})[0]["verdict"],
+                         "VERIFIED")
         for kwargs in ({"verdict":"INCONCLUSIVE"}, {"verdict":"UNVERIFIED"},
                        {"artifact_head":"c" * 40}, {"check_row":{**check, "external_id":"7:1"}},
-                       {"check_row":{**check, "app":{"id":1}}}):
+                       {"check_row":{**check, "app":{"id":1}}}, {"check_row":{**check, "details_url":"other"}},
+                       {"check_row":{**check, "id":8}}):
             with self.assertRaises(PublicationError):
                 run(**kwargs)
+
+    def test_merge_readiness_requires_a_current_authorized_human_without_changes(self):
+        link = "https://github.com/owner/fixture/actions/runs/5/artifacts/6"
+        pr = self.managed(body=pr_body(self.policy, self.head, self.report, link), mergeable_state="clean")
+        approved = {"state":"APPROVED", "commit_id":self.head, "user":{"id":20, "login":"reviewer", "type":"User"}}
+        stale = {**approved, "commit_id":self.policy.base_sha}
+        bot = {**approved, "user":{"id":30, "login":"review-bot", "type":"Bot"}}
+        author = {**approved, "user":{"id":10, "login":"author", "type":"User"}}
+        changes = {"state":"CHANGES_REQUESTED", "commit_id":self.head,
+                   "user":{"id":21, "login":"second", "type":"User"}}
+        cases = [([approved], ["write"], True), ([stale], ["write"], False),
+                 ([bot, author], [], False), ([approved], ["read"], False),
+                 ([approved, changes], ["write","admin"], False)]
+        for rows, permissions, expected in cases:
+            client = Mock(spec=GitHubPRClient)
+            client.request.side_effect = [pr, rows, *({"permission": permission} for permission in permissions)]
+            with patch("patchpilot.github_pr.repository"), patch("patchpilot.github_pr.protection"), \
+                    patch("patchpilot.github_pr.branch_sha", side_effect=[self.head, self.head, self.policy.base_sha]), \
+                    patch("patchpilot.github_pr.candidate", return_value=b"patch"), \
+                    patch("patchpilot.github_pr.read_verified", return_value=(self.report, link)):
+                self.assertEqual(merge_readiness(client, self.policy, 2, 5)["ready_for_manual_merge"], expected)
+            self.assertTrue(all(len(call.args) == 1 for call in client.request.call_args_list))

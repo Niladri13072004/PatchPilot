@@ -56,7 +56,7 @@ def main():
     report, _ = evaluate_repair(DockerSandbox(env["PATCHPILOT_SANDBOX_IMAGE"]),
                                 job_id=run_binding(policy, head), lease_generation=1,
                                 existing_candidate=patch.decode())
-    payload = {"run_id":run_id, "run_attempt":run_attempt, "repository_id":policy.repository_id,
+    payload = {"run_id":run_id, "run_attempt":run_attempt, "repository_id":policy.repository_id, "check_id":check["id"],
                "base_sha":policy.base_sha, "head_sha":head, "patch_sha256":sha256(patch), "report":report}
     Path("verification.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(report["verdict"], report["reason"])

@@ -3,6 +3,7 @@
 import base64
 import difflib
 from dataclasses import dataclass
+from hashlib import sha1
 from io import BytesIO
 import json
 import re
@@ -95,7 +96,8 @@ def repository(client, policy, *, write=False):
     if ((result.get("id"), result.get("full_name"), result.get("default_branch")) !=
             (policy.repository_id, policy.repository, BASE)
             or result.get("archived") is not False
-            or (write and result.get("permissions", {}).get("push") is not True)):
+            or (write and (result.get("permissions", {}).get("push") is not True
+                           or result.get("allow_auto_merge") is not False))):
         raise PublicationError("Repository identity or write permission differs from policy")
     if branch_sha(client, policy, BASE) != policy.base_sha:
         raise PublicationError("The protected base moved")
@@ -112,6 +114,7 @@ def protection(client, policy, *, creating=False):
             or reviews.get("required_approving_review_count", 0) < 1
             or reviews.get("dismiss_stale_reviews") is not True
             or reviews.get("require_last_push_approval") is not True
+            or any((reviews.get("bypass_pull_request_allowances") or {}).values())
             or protected.get("enforce_admins", {}).get("enabled") is not True
             or protected.get("required_conversation_resolution", {}).get("enabled") is not True
             or protected.get("allow_force_pushes", {}).get("enabled") is not False):
@@ -155,7 +158,11 @@ def candidate(client, policy, head):
         value = client.request(policy.api + "/git/blobs/" + oid)
         if value.get("sha") != oid or value.get("encoding") != "base64" or not (0 < value.get("size", 0) <= 4096):
             raise PublicationError("Unexpected Git blob")
-        return base64.b64decode("".join(value["content"].split()), validate=True).decode("utf-8")
+        content = base64.b64decode("".join(value["content"].split()), validate=True)
+        if len(content) != value["size"] or sha1(
+                f"blob {len(content)}\0".encode("ascii") + content, usedforsecurity=False).hexdigest() != oid:
+            raise PublicationError("GitHub blob bytes differ from the approved commit tree")
+        return content.decode("utf-8")
 
     source, profile, _ = load_fixture()
     if blob(before["cartons.py"]) != source or json.loads(blob(before["checks.json"])) != profile:
@@ -173,18 +180,27 @@ def run_binding(policy, head):
                                   "candidate": head}))[:32]
 
 
+def trusted_run(policy, workflow, run, run_id):
+    workflow_id = workflow.get("id")
+    return (type(workflow_id) is int and workflow_id > 0
+            and workflow.get("path") == ".github/workflows/" + WORKFLOW
+            and run.get("id") == run_id and run.get("workflow_id") == workflow_id
+            and run.get("head_sha") == policy.base_sha
+            and run.get("event") in {"workflow_dispatch", "pull_request_target"}
+            and run.get("repository", {}).get("id") == policy.repository_id)
+
+
 def read_verified(client, policy, head, run_id, patch):
     if type(run_id) is not int or run_id < 1:
         raise PublicationError("A GitHub verification run ID is required")
     api = policy.api + "/actions"
     workflow = client.request(api + "/workflows/" + WORKFLOW)
     run = client.request(api + f"/runs/{run_id}")
-    if (run.get("id") != run_id or run.get("workflow_id") != workflow.get("id")
-            or workflow.get("path") != ".github/workflows/" + WORKFLOW
-            or run.get("head_sha") != policy.base_sha or run.get("event") not in {"workflow_dispatch", "pull_request_target"}
-            or run.get("conclusion") != "success" or run.get("repository", {}).get("id") != policy.repository_id):
+    if not trusted_run(policy, workflow, run, run_id) or run.get("conclusion") != "success":
         raise PublicationError("The trusted workflow did not verify this base")
     attempt = run.get("run_attempt")
+    if type(attempt) is not int or attempt < 1:
+        raise PublicationError("The verification run attempt is invalid")
     data = client.request(api + f"/runs/{run_id}/artifacts?per_page=100")
     reports = [item for item in data["artifacts"] if item["name"] == f"patchpilot-verification-{attempt}"]
     if len(reports) != 1 or reports[0]["expired"] or reports[0]["size_in_bytes"] > MAX_REPORT:
@@ -208,8 +224,15 @@ def read_verified(client, policy, head, run_id, patch):
     query = urlencode({"check_name": CHECK, "filter": "latest"})
     checks = client.request(policy.api + f"/commits/{head}/check-runs?" + query)["check_runs"]
     link = f"https://github.com/{policy.repository}/actions/runs/{run_id}"
+    check_id = envelope.get("check_id")
+    if check_id is not None and (type(check_id) is not int or check_id < 1):
+        raise PublicationError("The verification artifact has an invalid check receipt")
+    # Actions may rewrite details_url to the custom check's own GitHub page.
+    # The verified artifact, fetched from the trusted workflow, remains authoritative.
     if not any(check.get("name") == CHECK and check.get("head_sha") == head
                and check.get("conclusion") == "success" and check.get("external_id") == f"{run_id}:{attempt}"
+               and (check_id is None or check.get("id") == check_id)
+               and check.get("details_url") in {link, f"https://github.com/{policy.repository}/runs/{check.get('id')}"}
                and check.get("app", {}).get("id") == CHECK_APP_ID for check in checks):
         raise PublicationError("The trusted verification status is missing on this commit")
     return report, link + f"/artifacts/{item['id']}"
@@ -220,9 +243,10 @@ def pr_body(policy, head, report, artifact):
     lines = "\n".join(f"- {item['stage']} / {item['check_id']}: {item['status']} (exit {item['exit_code']})"
                       for item in report["tests"])
     return f"""{policy.marker}
+<!-- patchpilot-verified:{head} -->
 ## Issue and root cause
 
-Refs #{policy.issue_number}. Integer floor division drops a partially filled carton.
+Refs #{policy.issue_number}. The carton count omits a partially filled carton. Integer floor division rounds down.
 
 ## Patch
 
@@ -242,6 +266,19 @@ Updates the approved arithmetic return in `cartons.py`.
 - Sandbox image `{attempt['image_id']}`
 - [Verification evidence]({artifact})
 """
+
+
+def managed_pr(client, policy, number):
+    if type(number) is not int or number < 1:
+        raise PublicationError("Invalid pull request number")
+    pr = client.request(policy.api + f"/pulls/{number}")
+    base, head = pr["base"], pr["head"]
+    if (pr.get("number") != number or pr.get("state") != "open"
+            or policy.marker not in (pr.get("body") or "")
+            or (head["repo"]["id"], head["ref"]) != (policy.repository_id, HEAD)
+            or (base["repo"]["id"], base["ref"], base["sha"]) != (policy.repository_id, BASE, policy.base_sha)):
+        raise PublicationError("The PR is outside the protected publication lifecycle")
+    return pr
 
 
 def publish(client, policy, run_id):
@@ -266,7 +303,7 @@ def publish(client, policy, run_id):
     if branch_sha(client, policy, HEAD) != head:
         raise PublicationError("The candidate moved during verification")
     if pulls:
-        pr = pulls[0]
+        pr = managed_pr(client, policy, pulls[0]["number"])
         if pr.get("head", {}).get("sha") != head:
             raise PublicationError("GitHub has not observed the verified head on this PR")
         if pr["body"] != body:
@@ -291,14 +328,8 @@ def revise(client, policy, number, head):
     """Fast-forward the managed head and dispatch verification from the protected base."""
     repository(client, policy, write=True)
     protection(client, policy)
-    pr = client.request(policy.api + f"/pulls/{number}")
-    target = pr.get("head", {})
-    base = pr.get("base", {})
-    if (pr.get("state") != "open" or policy.marker not in (pr.get("body") or "")
-            or (target.get("ref"), target.get("repo", {}).get("id")) != (HEAD, policy.repository_id)
-            or (base.get("ref"), base.get("repo", {}).get("id"), base.get("sha")) !=
-            (BASE, policy.repository_id, policy.base_sha)):
-        raise PublicationError("The revision must belong to the open managed PR")
+    pr = managed_pr(client, policy, number)
+    target = pr["head"]
     current = branch_sha(client, policy, HEAD)
     if target.get("sha") != current:
         raise PublicationError("GitHub has not observed the current PR head")
@@ -311,24 +342,80 @@ def revise(client, policy, number, head):
         commit = client.request(policy.api + f"/git/commits/{head}")
         if commit.get("sha") != head or [parent["sha"] for parent in commit["parents"]] != [current]:
             raise PublicationError("A revision must build directly on the current managed head")
+        pending_body = (f"{policy.marker}\n## Revision awaiting verification\n\n"
+                        f"Refs #{policy.issue_number}. Proposed head: `{head}`. "
+                        "GitHub will require independent verification and a fresh review of this commit.")
+        if pr["body"] != pending_body:
+            client.request(policy.api + f"/pulls/{number}", "PATCH", {"body": pending_body})
         client.request(policy.api + "/git/refs/heads/" + quote(HEAD, safe="/"), "PATCH", {
             "sha":head, "force":False,
         })
     if branch_sha(client, policy, HEAD) != head:
         raise PublicationError("The branch moved before verification could be dispatched")
-    # Retrying after a lost dispatch response never changes the branch again.
+    # Prefer a check that the trusted verifier already started for this head.
+    # A lost dispatch before check creation may still repeat the harmless CI run.
+    for check in client.request(policy.api + f"/commits/{head}/check-runs?" +
+                                urlencode({"check_name": CHECK, "filter": "latest"}))["check_runs"]:
+        binding = re.fullmatch(r"([1-9][0-9]{0,19}):([1-9][0-9]{0,8})", check.get("external_id") or "")
+        if (binding and check.get("name") == CHECK and check.get("head_sha") == head
+                and check.get("app", {}).get("id") == CHECK_APP_ID
+                and check.get("status") in {"queued", "in_progress", "completed"}
+                and check.get("conclusion") in {None, "success"}):
+            run_id, attempt = map(int, binding.groups())
+            run = client.request(policy.api + f"/actions/runs/{run_id}")
+            if (trusted_run(policy, metadata, run, run_id) and run.get("run_attempt") == attempt
+                    and run.get("conclusion") in {None, "success"}):
+                return {"number": number, "head_sha": head, "workflow_run_id": run_id}
     run = client.request(workflow + "/dispatches", "POST", {"ref":BASE, "inputs":{"head_sha":head}})
     return {"number":number, "head_sha":head, "workflow_run_id":(run or {}).get("workflow_run_id")}
 
 
-def reviews(client, policy, number):
-    repository(client, policy)
-    pr = client.request(policy.api + f"/pulls/{number}")
-    if policy.marker not in (pr.get("body") or "") or pr.get("head", {}).get("ref") != HEAD:
-        raise PublicationError("The PR is outside this publication lifecycle")
+def _review_rows(client, policy, number):
     rows = client.request(policy.api + f"/pulls/{number}/reviews?per_page=100")
     if len(rows) >= 100:
         raise PublicationError("The review response exceeded the bounded page")
+    return rows
+
+
+def reviews(client, policy, number):
+    repository(client, policy)
+    pr = managed_pr(client, policy, number)
+    rows = _review_rows(client, policy, number)
     return {"head_sha":pr["head"]["sha"], "mergeable_state":pr["mergeable_state"],
             "reviews":[{"author":item["user"]["login"], "state":item["state"], "commit_sha":item["commit_id"],
                         "body":item["body"], "url":item["html_url"]} for item in rows]}
+
+
+def merge_readiness(client, policy, number, run_id):
+    """Check the exact published revision. Merging remains a manual GitHub action."""
+    repository(client, policy, write=True)
+    protection(client, policy)
+    pr = managed_pr(client, policy, number)
+    head = pr["head"]["sha"]
+    if branch_sha(client, policy, HEAD) != head:
+        raise PublicationError("GitHub has not observed the current revision on this PR")
+    report, artifact = read_verified(client, policy, head, run_id, candidate(client, policy, head))
+    if pr["body"] != pr_body(policy, head, report, artifact):
+        raise PublicationError("Publish the current verification evidence before reviewing merge readiness")
+    latest = {}
+    for review in _review_rows(client, policy, number):
+        reviewer = review.get("user") or {}
+        if (reviewer.get("type") != "User" or reviewer.get("id") == pr["user"]["id"]
+                or review["state"] not in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}):
+            continue
+        latest[reviewer["login"]] = review
+    approvals = []
+    changes = []
+    for login, review in latest.items():
+        permission = client.request(policy.api + "/collaborators/" + quote(login, safe="") + "/permission")
+        if permission.get("permission") not in {"write", "maintain", "admin"}:
+            continue
+        if review["state"] == "APPROVED" and review["commit_id"] == head:
+            approvals.append(login)
+        elif review["state"] == "CHANGES_REQUESTED":
+            changes.append(login)
+    if branch_sha(client, policy, HEAD) != head or branch_sha(client, policy, BASE) != policy.base_sha:
+        raise PublicationError("GitHub branches changed during the approval check")
+    ready = bool(approvals and not changes and pr.get("draft") is False and pr.get("mergeable_state") == "clean")
+    return {"head_sha": head, "verified_run_id": run_id, "human_approvals": approvals,
+            "requested_changes": changes, "ready_for_manual_merge": ready, "url": pr["html_url"]}
