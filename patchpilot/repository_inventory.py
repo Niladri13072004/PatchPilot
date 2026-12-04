@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from time import monotonic
 from .project_intelligence import SOURCE_LANGUAGES as LANGUAGES
+from .repository_context import doc_kind
 from .secure_workspace import WorkspaceAccessUnavailable, open_root, open_beneath, read_regular
 
 
@@ -117,13 +118,15 @@ def inventory(root: Path, *, limits: InventoryLimits = InventoryLimits(), check=
             test = (lower.startswith('test_') or lower.endswith('_test.py') or
                     (ext in LANGUAGES and path.stem.lower().endswith(('.test', '.spec'))) or '__tests__' in path.parts)
             config = lower in {'package.json', 'tsconfig.json', 'dockerfile', 'pyproject.toml'} or lower.endswith('.config.js')
-            category = ('test' if test else 'instruction' if lower in INSTRUCTIONS else 'configuration' if config
-                        else 'source' if ext in LANGUAGES else 'documentation' if ext in {'.md', '.rst', '.txt'}
+            document = doc_kind(name)
+            instruction = lower in INSTRUCTIONS or document == 'repository_instructions'
+            category = ('test' if test else 'instruction' if instruction else 'configuration' if config
+                        else 'source' if ext in LANGUAGES else 'documentation' if document or ext in {'.md', '.rst', '.txt'}
                         else 'asset')
             size = metadata.st_size if secure else child.stat(follow_symlinks=False).st_size
             entry = {'path': name, 'size': size, 'extension': ext, 'language': LANGUAGES.get(ext),
                      'category': category, 'is_test': test, 'is_config': config,
-                     'is_instruction': lower in INSTRUCTIONS, 'skipped': None}
+                     'is_instruction': instruction, 'skipped': None}
             entries.append(entry)
             if lower in SECRET_NAMES or lower.startswith('.env.') or ext in {'.pem', '.key', '.p12', '.pfx'}:
                 entry['skipped'] = 'sensitive_filename'

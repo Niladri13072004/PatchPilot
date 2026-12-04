@@ -15,6 +15,36 @@ jobs:
           persist-credentials: false
       - run: python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-api.txt
       - run: .venv/bin/python -B -m unittest discover -s tests -v
+  studio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements-api.txt
+          printf '%s\n' "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Install Studio and pinned Chromium
+        working-directory: studio
+        run: |
+          node --version
+          npm ci
+          npx --no-install playwright install --with-deps chromium
+      - name: Type-check and lint Studio
+        working-directory: studio
+        run: npm run typecheck && npm run lint
+      - name: Test Studio against its SQLite-backed analysis API
+        working-directory: studio
+        run: npm run test:browser -- --reporter=line
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: always()
+        with:
+          name: studio-browser-evidence
+          path: studio/test-results
+          if-no-files-found: warn
+          retention-days: 7
   postgres-and-sandbox:
     runs-on: ubuntu-24.04
     timeout-minutes: 16

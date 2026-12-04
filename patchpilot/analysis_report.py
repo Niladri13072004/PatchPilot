@@ -7,6 +7,7 @@ import re
 from .project_intelligence import project_report
 from .lexical_relationships import CALLABLE_KINDS, symbol_identity
 from .repository_graph import MAX_GRAPH_BYTES, MAX_MODULE_EDGES, MAX_CALL_EDGES, MAX_EXPORT_EDGES, reverse_index
+from .repository_context import MAX_CASES, MAX_CONTEXT_BYTES, TEST_MARKERS, context_report, is_test_path
 
 from .github import SECRET_PATTERN
 
@@ -138,7 +139,19 @@ def _file(item):
                 edge['kind'] = item_edge['kind']
             edges.append(edge)
         result[field] = edges
-    return {**result, 'symbols': symbols,
+    markers, line_count = [], _number(item.get('source_line_count'))
+    if is_test_path(path) and state == 'ok' and line_count:
+        supplied = item.get('test_markers', ())
+        if len(supplied) > MAX_CASES:
+            raise ValueError('Too many test declarations')
+        for marker in supplied:
+            kind, line, column = marker.get('kind'), _number(marker.get('line')), _number(marker.get('column'))
+            if kind not in TEST_MARKERS or not line or line > line_count or not column:
+                raise ValueError('Invalid test declaration location')
+            markers.append({'kind': kind, 'line': line, 'column': column})
+        if item.get('test_markers_truncated') is True:
+            result['test_markers_truncated'] = True
+    return {**result, 'symbols': symbols, **({'test_markers': markers} if markers else {}),
             **({'source_line_count': size} if (size := _number(item.get('source_line_count'))) else {}),
             'diagnostics': [{'kind': note['kind'], 'line': _number(note.get('line')) or 1,
                              'column': _number(note.get('column')) or 1}
@@ -270,7 +283,8 @@ def _file_coverage(row, file, pending):
 
 
 def analysis_report(*, files=(), inventory=None, reason=None, failed=False, partial=False, scope=None,
-                    omitted=0, summary_counts=None, metadata=None, relationships=None):
+                    omitted=0, summary_counts=None, metadata=None, relationships=None, documents=None,
+                    context_limited=False):
     """Construct a report from structured facts. Do not retain raw source or arbitrary fields."""
     inventory = inventory or {}
     source = [item for raw in files if (item := _file(raw)) is not None]
@@ -342,6 +356,12 @@ def analysis_report(*, files=(), inventory=None, reason=None, failed=False, part
         report['relationship_graph'] = graph
         if report_bytes(graph) > MAX_GRAPH_BYTES or report_bytes(report) > MAX_REPORT_BYTES:
             report['relationship_graph'] = _graph_summary()
+    if documents is not None:
+        context = context_report(report, documents, digest=_digest, incomplete=incomplete or failed,
+                                 limited=context_limited)
+        report['repository_context'] = context
+        if report_bytes(context) > MAX_CONTEXT_BYTES or report_bytes(report) > MAX_REPORT_BYTES:
+            report['repository_context'] = context_report(report, (), digest=_digest, incomplete=True, limited=True)
     if report_bytes(report) > MAX_REPORT_BYTES:
         counts['truncated'] += counts['parsed']
         counts['parsed'] = 0
@@ -353,6 +373,8 @@ def analysis_report(*, files=(), inventory=None, reason=None, failed=False, part
                                                            digest=_digest, truncation=TRUNCATION, summary=True)
         if relationships is not None:
             report['relationship_graph'] = _graph_summary()
+        if documents is not None:
+            report['repository_context'] = context_report(report, (), digest=_digest, incomplete=True, limited=True)
     return report
 
 
@@ -361,11 +383,14 @@ def normalize_report(result, scope):
         raise ValueError('Unsupported analysis schema')
     coverage = result['coverage']
     metadata = result['project_intelligence']['metadata'] if 'project_intelligence' in result else None
+    context = result.get('repository_context')
     return analysis_report(files=result['files'], inventory=result['inventory'], reason=result.get('reason'),
                            failed=coverage['status'] == 'failed', partial=result['status'] == 'partial',
                            scope=scope, omitted=coverage['omitted_detail_entries'],
                            summary_counts=coverage['counts'], metadata=metadata,
-                           relationships=result.get('relationship_graph'))
+                           relationships=result.get('relationship_graph'),
+                           documents=context['documentation']['documents'] if context is not None else None,
+                           context_limited=context is not None and context.get('reason') == 'context_output_limit')
 
 
 def legacy_report(result):

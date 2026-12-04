@@ -4,6 +4,8 @@ from collections import defaultdict
 from hashlib import sha256
 import json
 
+from .repository_context import MAX_CASES, TEST_MARKERS
+
 
 CALLABLE_KINDS = {'function', 'arrow_function', 'method'}
 FUNCTIONS = {'function_declaration', 'generator_function_declaration', 'function_expression',
@@ -14,6 +16,7 @@ BLOCKS = {'statement_block', 'for_statement', 'for_in_statement', 'switch_body',
           'class_static_block', 'class_body'}
 MAX_CALL_SITES = 1600
 MAX_LEXICAL_FACTS = 24000
+TEST_FRAMEWORK_MODULES = {'node:test', 'vitest', '@jest/globals', '@playwright/test', 'mocha'}
 
 
 def identity(*parts):
@@ -163,7 +166,8 @@ def analyze_javascript_relationships(root, path, symbols, imports, exports, safe
     by_point = {(row['start_line'], row['start_column']): row for row in symbols}
     edges = {(row['line'], row['column']): row for row in imports}
     by_export = {(row['line'], row['column']): row for row in exports}
-    require_sites, export_sites, cjs_writes, member_writes, export_refs = {}, [], [], [], []
+    require_sites, export_sites, cjs_writes, member_writes, export_refs, test_sites = {}, [], [], [], [], []
+    test_markers_truncated = False
     stack = [(root, facts.root, facts.root, None)]
     while stack:
         node, scope, function_scope, caller = stack.pop()
@@ -257,6 +261,14 @@ def analyze_javascript_relationships(root, path, symbols, imports, exports, safe
                 name = None
             if _require(node, safe_name) and point in edges and facts.retain():
                 require_sites[point] = scope
+            if name and member is None:
+                arguments = node.child_by_field_name('arguments')
+                if (arguments and arguments.named_child_count in {2, 3} and arguments.named_child(0).type == 'string'
+                        and arguments.named_child(arguments.named_child_count - 1).type in FUNCTIONS):
+                    if len(test_sites) < MAX_CALL_SITES:
+                        test_sites.append((point, scope, name))
+                    else:
+                        test_markers_truncated = True
             facts.call(scope, caller, point, name, member)
         elif kind == 'new_expression':
             facts.call(scope, caller, point, None)
@@ -288,7 +300,23 @@ def analyze_javascript_relationships(root, path, symbols, imports, exports, safe
                 if edge and names[name]['kind'] != 'dynamic_unresolved':
                     edge.setdefault('specifiers', []).append({'name': binding['name'], 'alias': name})
     export_facts, commonjs = _export_facts(facts, by_point, by_export, export_sites, cjs_writes, export_refs, safe_name)
-    return {**facts.result(export_facts), 'commonjs': commonjs}
+    markers = []
+    if not facts.opaque:
+        for (line, column), scope, name in test_sites:
+            _, binding = facts.lookup(scope, name)
+            if binding is None:
+                kind = name
+            elif binding['kind'] == 'import' and (edge := edges.get(binding['point'])) and edge.get('module') in TEST_FRAMEWORK_MODULES:
+                kind = 'test' if binding['name'] == 'default' and edge['module'] == 'node:test' else binding['name']
+            else:
+                continue
+            if kind in TEST_MARKERS:
+                if len(markers) == MAX_CASES:
+                    test_markers_truncated = True
+                    break
+                markers.append({'kind': kind, 'line': line, 'column': column})
+    return {**facts.result(export_facts), 'commonjs': commonjs, 'test_markers': markers,
+            'test_markers_truncated': test_markers_truncated}
 
 
 def _required_binding(pattern, local, member, safe_name):

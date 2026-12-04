@@ -87,10 +87,10 @@ def parse_python(path, text, limit_error, *, max_nodes, max_symbols, max_imports
                     targets.extend(reversed(target.elts))
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                edge(node, (alias,))
+                edge(alias, (alias,), module=alias.name)
                 lexical.bind(scope, safe_identifier(alias.asname or alias.name.split('.', 1)[0]))
         elif isinstance(node, ast.ImportFrom):
-            edge(node, node.names, module=node.module if node.level else None, level=node.level)
+            edge(node, node.names, module=node.module, level=node.level)
             for alias in node.names:
                 if alias.name == '*':
                     lexical.opaque = True
@@ -153,3 +153,24 @@ def resolve_python_relative(path, item, eligible):
     base = directory / parts[-1]
     matches = [candidate for candidate in (f'{base}.py', str(base / '__init__.py')) if candidate in eligible]
     return matches[0] if len(matches) == 1 else None
+
+
+def resolve_python_project(path, module, eligible, roots):
+    """Find a unique regular local Python module in the nearest declared project."""
+    if not module or not all(part.isidentifier() for part in module.split('.')):
+        return []
+    root = next((parent for parent in PurePosixPath(path).parents if parent.as_posix() in roots), None)
+    if root is None:
+        return []
+    parts = module.split('.')
+    matches = []
+    for start in (root, root / 'src'):
+        folder = start
+        for part in parts[:-1]:
+            folder /= part
+            if str(folder / '__init__.py') not in eligible:
+                break
+        else:
+            base = folder / parts[-1]
+            matches.extend(name for name in (f'{base}.py', str(base / '__init__.py')) if name in eligible)
+    return sorted(set(matches))

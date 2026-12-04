@@ -309,3 +309,39 @@ addopts = "arbitrary_value_canary"
         response = self.client.get(f'/api/v1/repairs/{session}/analysis')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['analysis']['result']['relationship_graph'], report['relationship_graph'])
+
+    def test_documentation_context_requires_verified_file_bytes_and_scope(self):
+        from unittest.mock import patch
+        from patchpilot.ast_engine import analyze_repository
+        from patchpilot.fixture import sha256
+
+        session = self.queue()
+        lease, _ = self.store.claim(self.worker)
+        attempt = uuid4()
+        root = Path(self.enterContext(TemporaryDirectory()))
+        repository = PublicRepository(1, 'test/cartons', 'main', BASE_COMMIT)
+        self.store.reserve_workspace(lease, attempt, root, repository)
+        self.store.workspace_lease(lease, attempt, {'DOWNLOADING'}, 'IN_USE')
+        workspace = {'attempt_id': attempt, 'session_id': session, **vars(repository)}
+        self.store.begin_repository_analysis(lease, workspace)
+        texts = {'README.md': '## Architecture\nraw_document_canary\n', 'app.py': 'def main(): return 1'}
+        with patch('patchpilot.ast_engine.inventory', return_value=({'files':[{'path': path} for path in texts]}, texts)):
+            report = analyze_repository(root)
+        snapshot = {path: sha256(text) for path, text in texts.items()}
+        with self.assertRaisesRegex(IntakeError, 'Repository context did not match'):
+            self.store.finish_repository_analysis(lease, {**workspace, 'verified_files': {
+                **snapshot, 'README.md': 'f' * 64}}, report)
+        with self.assertRaisesRegex(IntakeError, 'omitted verified evidence'):
+            self.store.finish_repository_analysis(lease, {**workspace, 'verified_files': {
+                **snapshot, 'docs/ARCHITECTURE.md':'f' * 64}}, report)
+        verified = {**workspace, 'verified_files': snapshot}
+        with self.assertRaises(IntakeError):
+            self.store.finish_repository_analysis(Lease(lease.job_id, lease.generation + 1, lease.worker_id),
+                                                  verified, report)
+        self.store.finish_repository_analysis(lease, verified, report)
+        self.store.finish_repository_analysis(lease, verified, report)
+        response = self.client.get(f'/api/v1/repairs/{session}/analysis')
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('raw_document_canary', response.text)
+        self.assertEqual(response.json()['analysis']['result']['repository_context'], report['repository_context'])
+        self.assertEqual(self.client.get(f'/api/v1/repairs/{session}/analysis?target_id=' + '0' * 64).status_code, 404)

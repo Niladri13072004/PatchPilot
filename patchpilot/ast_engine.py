@@ -16,7 +16,8 @@ from .analysis_report import (
 from .bounded_process import OutputLimitExceeded, run_bounded
 from .lexical_relationships import analyze_javascript_relationships
 from .project_intelligence import METADATA_LIMIT, METADATA_NAMES, is_metadata, parse_metadata, resolve_metadata
-from .python_analysis import parse_python, resolve_python_relative
+from .python_analysis import parse_python, resolve_python_project, resolve_python_relative
+from .repository_context import doc_kind, scan_documents
 from .repository_graph import build_relationships, configured_alias, module_candidates
 from .repository_inventory import EXCLUDED, inventory, InventoryLimitExceeded, InventoryLimits
 
@@ -248,8 +249,11 @@ def _parse_file_child(path, text, *, max_nodes=100000, max_symbols=10000, max_im
             symbol['exported'] = True
     relationships = ({} if has_error else analyze_javascript_relationships(
         tree.root_node, path, symbols, imports, exports, safe_identifier))
+    markers = relationships.pop('test_markers', [])
+    markers_truncated = relationships.pop('test_markers_truncated', False)
     return {'path': path, 'parse_status': 'error' if has_error else 'ok', 'lexical': relationships,
             'symbols': symbols, 'imports': imports, 'exports': exports, 'diagnostics': diagnostics,
+            'test_markers': markers, 'test_markers_truncated': markers_truncated,
             'source_sha256': sha256(source).hexdigest(), 'source_line_count': text.count('\n') + 1,
             'flow_truncated': flow_truncated}
 
@@ -327,7 +331,7 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
     if verified_files is not None:
         seen = {item['path'] for item in catalog['files']}
         missing = [{'path': path, 'skipped': 'unsafe_or_changed'} for path in sorted(verified_files)
-                   if path not in seen and (is_metadata(path) or
+                   if path not in seen and (is_metadata(path) or doc_kind(path) or
                                             PurePosixPath(path).suffix.lower() in (*SOURCE_EXTENSIONS, *UNSUPPORTED_SOURCE))
                    and not any(part.lower() in EXCLUDED for part in PurePosixPath(path).parts[:-1])]
         catalog = {**catalog, 'files': [*catalog['files'], *missing]}
@@ -371,8 +375,10 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
         graph = build_relationships(files, check, deadline=deadline)
         if incomplete_graph:
             graph['status'] = 'partial'
+        documents = scan_documents({path: texts[path] for path in observed}, check=check,
+                                   expired=lambda: monotonic() >= deadline)
         return analysis_report(files=files, inventory=catalog, reason=reason, partial=reason is not None,
-                               metadata=metadata, relationships=graph)
+                               metadata=metadata, relationships=graph, documents=documents)
 
     for path in sorted(eligible):
         record = parse(path)
@@ -383,6 +389,12 @@ def analyze_repository(root, *, inventory_limits=InventoryLimits(), parser_limit
             specs = item.get('specifiers', ())
             if specs and all(spec.get('type_only') is True for spec in specs):
                 item['type_only'] = True
+            if path.lower().endswith('.py') and item['resolution'] == 'external_or_alias':
+                candidates = resolve_python_project(path, module, eligible, manifest_roots['pyproject.toml'])
+                if len(candidates) == 1:
+                    item.update(resolution='resolved', resolved_path=candidates[0])
+                elif candidates:
+                    item['resolution'] = 'ambiguous'
             if item['resolution'] == 'external_or_alias' and (alias := configured_alias(
                     path, module, configs, eligible, MODULE_EXTENSIONS)):
                 item.update(alias)

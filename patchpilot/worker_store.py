@@ -16,6 +16,7 @@ from .intake_store import ACTIVE_STATUSES, IntakeError, IntakeStore, now, sessio
 from .localization import build_report
 from .manifest import manifest
 from .project_intelligence import SOURCE_LANGUAGES, is_metadata
+from .repository_context import doc_kind, is_test_path
 from .repair import Attempt, validate_evaluation
 from .repair_target import targets
 from .repository_inventory import EXCLUDED
@@ -229,6 +230,21 @@ class WorkerStore(IntakeStore):
                     and any(row['path'] != scope['path'] for row in projected['inventory']['files'])):
                 raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Project evidence exceeded the pinned source scope')
             verified = workspace.get('verified_files')
+            if (context := projected.get('repository_context')) is not None:
+                test_paths = context['test_discovery']['tests']
+                docs = context['documentation']['documents']
+                for item in [*test_paths, *docs]:
+                    path = item['path']
+                    checksum = item.get('source_sha256') or item.get('evidence', {}).get('source_sha256')
+                    if verified is None or path not in verified or (checksum is not None and verified[path] != checksum):
+                        raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Repository context did not match the verified snapshot')
+                for section, observed, relevant in (('documentation', docs, doc_kind),
+                                                    ('test_discovery', test_paths, is_test_path)):
+                    if verified is not None and context[section]['status'] in {'complete', 'empty'}:
+                        known = {item['path'] for item in observed}
+                        if any(relevant(path) and path not in known and not any(part.lower() in EXCLUDED
+                               for part in PurePosixPath(path).parts[:-1]) for path in verified):
+                            raise IntakeError(409, 'ANALYSIS_COVERAGE_MISMATCH', 'Complete context omitted verified evidence')
             if 'relationship_graph' in projected and verified is None and any(
                     projected['relationship_graph'][field] for field in ('module_edges', 'export_edges', 'call_edges')):
                 raise IntakeError(409, 'EVIDENCE_SCOPE_MISMATCH', 'Relationship evidence requires a verified snapshot')
