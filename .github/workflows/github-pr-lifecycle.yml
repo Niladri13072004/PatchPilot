@@ -15,3 +15,34 @@ jobs:
           persist-credentials: false
       - run: python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-api.txt
       - run: .venv/bin/python -B -m unittest discover -s tests -v
+  postgres-and-sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: patchpilot_ci
+          POSTGRES_PASSWORD: disposable-ci-only
+          POSTGRES_DB: patch_ci
+        ports: ['5432/tcp']
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U patchpilot_ci -d patch_ci"
+          --health-interval 5s --health-timeout 4s --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-api.txt
+      - name: Build the isolated Linux runtime
+        run: |
+          docker info --format '{{.OSType}}' | grep -x linux
+          docker build -f Dockerfile.repository-verification -t patchpilot-replay:pr .
+          printf 'PATCHPILOT_SANDBOX_IMAGE=%s\n' "$(docker image inspect --format '{{.Id}}' patchpilot-replay:pr)" >> "$GITHUB_ENV"
+      - name: Run PostgreSQL and physical sandbox regressions
+        env:
+          PATCHPILOT_TEST_DATABASE_URL: postgresql+psycopg://patchpilot_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/patch_ci
+          PATCHPILOT_TEST_REAL_RUNTIME: '1'
+        run: |
+          DATABASE_URL="$PATCHPILOT_TEST_DATABASE_URL" .venv/bin/python -B -m alembic upgrade head
+          .venv/bin/python -B -m unittest discover -s tests -v
